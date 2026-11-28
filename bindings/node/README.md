@@ -21,9 +21,11 @@ if (route.kind === 'steps') {
 }
 ```
 
-`snapshot.toJSON()` gives the whole configuration as plain objects: the mode in effect,
-each proxy's host, port and credentials, the bypass rules, and every source's own mode.
-`util.inspect` masks passwords; `toJSON()` and `JSON.stringify(snapshot)` hold them.
+`snapshot.toJSON()` gives the whole configuration as plain objects: every source's
+settings with each proxy's host, port and credentials and the bypass rules, and which
+setting is in effect (`effective`). Where a script or auto-detect is in effect,
+`sources[].settings.manual` still holds the static proxies the store names (Windows, macOS,
+iOS); on Windows they are what a client that runs no PAC can fall back to.
 
 ## PAC
 
@@ -34,7 +36,7 @@ each proxy's host, port and credentials, the bypass rules, and every source's ow
 | `'none'` (default) | No engine: the route names the PAC URL, script or WPAD |
 | `'native'` | The OS's engine (WinHTTP, CFNetwork), with real DNS |
 | `'quickjs'` | QuickJS in this process, under `policy` |
-| `'auto'` | The OS's engine where it has one for the mode, else QuickJS |
+| `'auto'` | The OS's engine where it has one for the setting in effect, else QuickJS |
 
 `script` runs a PAC body you fetched yourself, and `wpad: true` lets the OS discover one
 (Windows, macOS). `route.engine` says which engine answered. QuickJS's default policy
@@ -42,6 +44,31 @@ answers as if off every network (`myIpAddress()` is `127.0.0.1` and `dnsResolve`
 `null`), so a script that picks a proxy by network needs a `policy` that says where the
 machine is. `routeAsync` runs on a libuv worker, so a download or a slow script does not
 block the event loop.
+
+`bypass: 'localhost,127.0.0.1,.corp.example'` sends those destinations direct on top of the
+settings, in `no_proxy`'s grammar, before any PAC script runs. GNOME and KDE settings do
+not exclude loopback, so an application that talks to a local server lists it here.
+
+## Settings of your own
+
+`precedence: 'only'` reads no OS settings, so a test answers the same on every machine and
+an application can route by its own configuration:
+
+```js
+const manual = readSync({
+  precedence: 'only',
+  env: { https_proxy: 'http://proxy.corp.example:8080', no_proxy: '<local>,.corp.example' },
+});
+const pac = readSync({ precedence: 'only', autoConfig: { script: 'function FindProxyForURL(u, h) { … }' } });
+pac.route('https://example.com/', { pac: 'quickjs' });
+```
+
+`env` takes the same variables as the environment: `http_proxy`, `https_proxy`,
+`ftp_proxy`, `all_proxy` (`socks5h://…` for SOCKS) and `no_proxy`, where `<local>` sends a
+name without a dot direct and `<-loopback>` stops sending loopback direct. `autoConfig`
+takes a PAC script's `url` (`http:`, `https:` or `file:`) or the `script` itself. QuickJS
+runs either the same way everywhere; the OS's engine runs a URL on Windows and macOS and a
+script on macOS only.
 
 ## Watching
 

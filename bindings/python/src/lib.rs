@@ -1,27 +1,14 @@
-//! Python bindings: `read()` takes one snapshot of the OS proxy settings layered with the
-//! environment, and `Snapshot.route(url)` answers from it without touching the OS again,
-//! unless `pac` names an engine for the snapshot's PAC configuration: the OS's, which may
-//! download the script, or QuickJS.
-//!
-//! The environment is read only with the GIL held, so no other Python thread's
-//! `os.environ` write (which calls `putenv`) lands while it is. `read()` and `watch()` copy
-//! it, then release the GIL for the OS read or the watcher's start; the read, the start and
-//! every re-read of the watcher use the copy.
-//!
-//! `on_change` runs on the pump thread, with the GIL. `close()` releases the GIL while it
-//! waits for that thread, so a callback waiting for the GIL cannot deadlock it; a watcher
-//! the garbage collector frees stops without waiting.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use proxy_watch::{CapturedEnv, ProxyConfig};
-use proxy_watch_shared::{self as shared, Answer, Failure, Layering};
-use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
+use proxy_watch_shared::{self as shared, Answer, Failure, FailureCode, Layering, ReadMode};
+use pyo3::exceptions::{PyException, PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyString, PyType};
 use pyo3::{IntoPyObjectExt, PyTypeInfo};
 use pyo3::{PyTraverseError, PyVisit};
 
@@ -32,35 +19,146 @@ pyo3::create_exception!(
     "A failure; `code` names it, as `ERR_INVALID_URL` or `ERR_WATCHER_CLOSED`."
 );
 
-// Set by an `atexit` hook: a pump thread must not take the GIL while the interpreter
-// finalizes.
 static FINALIZING: AtomicBool = AtomicBool::new(false);
 
+static INVALID_ARG_VALUE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+fn invalid_arg_value_error(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    INVALID_ARG_VALUE_ERROR
+        .get_or_try_init(py, || {
+            let namespace = PyDict::new(py);
+            namespace.set_item("__module__", "proxy_watch")?;
+            namespace.set_item(
+                "__doc__",
+                "An argument out of range or of an unknown name; `code` is `ERR_INVALID_ARG_VALUE`.",
+            )?;
+            let bases = (
+                py.get_type::<ProxyWatchError>(),
+                py.get_type::<PyValueError>(),
+            );
+            Ok(PyType::type_object(py)
+                .call1(("InvalidArgValueError", bases, namespace))?
+                .cast_into::<PyType>()?
+                .unbind())
+        })
+        .map(|class| class.bind(py))
+}
+
 fn error(py: Python<'_>, failure: Failure) -> PyErr {
-    let error = ProxyWatchError::new_err(failure.message);
-    if let Err(set) = error.value(py).setattr("code", failure.code) {
+    let error = match failure.code {
+        FailureCode::InvalidArgValue => match invalid_arg_value_error(py) {
+            Ok(class) => PyErr::from_type(class.clone(), failure.message),
+            Err(error) => return error,
+        },
+        _ => ProxyWatchError::new_err(failure.message),
+    };
+    if let Err(set) = error.value(py).setattr("code", failure.code.as_str()) {
         return set;
     }
     error
+}
+
+const ENVIRON_TRIES: usize = 1000;
+
+fn copied<'py>(py: Python<'py>, mapping: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+    let os = py.import("os")?;
+    let environ = mapping.is(&os.getattr("environ")?)
+        || os
+            .getattr("environb")
+            .is_ok_and(|environb| mapping.is(&environb));
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match PyDict::type_object(py).call1((mapping,)) {
+            Ok(copy) => return Ok(copy.cast_into::<PyDict>()?),
+            Err(error)
+                if environ && tries < ENVIRON_TRIES && error.is_instance_of::<PyKeyError>(py) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn captured(py: Python<'_>) -> PyResult<CapturedEnv> {
+    #[cfg(unix)]
+    {
+        use pyo3::types::PyBytes;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let environb = py.import("os")?.getattr("environb")?;
+        let copy = copied(py, &environb)?;
+        let mut vars = Vec::with_capacity(copy.len());
+        for (name, value) in copy.iter() {
+            let name = name.cast_into::<PyBytes>()?.as_bytes().to_vec();
+            let value = value.cast_into::<PyBytes>()?.as_bytes().to_vec();
+            vars.push((OsString::from_vec(name), OsString::from_vec(value)));
+        }
+        Ok(CapturedEnv::from_vars(vars))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = py;
+        Ok(CapturedEnv::capture())
+    }
+}
+
+fn auto_config(
+    py: Python<'_>,
+    given: Option<Bound<'_, PyAny>>,
+) -> PyResult<Option<shared::AutoConfig>> {
+    let Some(given) = given else {
+        return Ok(None);
+    };
+    let invalid = || {
+        error(
+            py,
+            Failure::new(
+                FailureCode::InvalidArgValue,
+                "auto_config is a mapping holding exactly one of 'url' and 'script', a str",
+            ),
+        )
+    };
+    let given = PyDict::type_object(py)
+        .call1((given,))
+        .and_then(|dict| Ok(dict.cast_into::<PyDict>()?))
+        .map_err(|_| invalid())?;
+    if given.len() != 1 {
+        return Err(invalid());
+    }
+    let (key, value) = given.iter().next().ok_or_else(invalid)?;
+    let value = value.extract::<String>().map_err(|_| invalid())?;
+    match key.extract::<String>().as_deref() {
+        Ok("url") => Ok(Some(shared::AutoConfig::Url(value))),
+        Ok("script") => Ok(Some(shared::AutoConfig::Script(value))),
+        _ => Err(invalid()),
+    }
 }
 
 fn layering(
     py: Python<'_>,
     env: Option<Bound<'_, PyAny>>,
     precedence: Option<&str>,
+    auto_config: Option<Bound<'_, PyAny>>,
+    watching: bool,
 ) -> PyResult<Layering> {
-    // Copied through `dict()`: `env` is any mapping, and `os.environ` is not a `dict`.
-    //
-    // The core's rule for the process environment, so that one unrelated variable cannot
-    // fail the call: `os.environ` holds bytes that are not UTF-8 as surrogates. A name
-    // holding one is none of the names read, so it is dropped; a value holding one is kept
-    // with replacement characters, so a proxy variable holding one is refused and recorded
-    // as rejected.
+    let auto_config = self::auto_config(py, auto_config)?;
+    let mode = ReadMode::new(precedence, auto_config, env.is_some())
+        .and_then(|mode| {
+            if watching {
+                mode.watchable().map(|()| mode)
+            } else {
+                Ok(mode)
+            }
+        })
+        .map_err(|failure| error(py, failure))?;
+    let env = match env {
+        Some(env) => Some(env),
+        None if mode.needs_env() => Some(py.import("os")?.getattr("environ")?),
+        None => None,
+    };
     let env = env
         .map(|env| -> PyResult<HashMap<String, String>> {
-            let env = PyDict::type_object(py)
-                .call1((env,))?
-                .cast_into::<PyDict>()?;
+            let env = copied(py, &env)?;
             let mut vars = HashMap::with_capacity(env.len());
             for (name, value) in env.iter() {
                 let name = name.cast_into::<PyString>()?;
@@ -72,17 +170,10 @@ fn layering(
             Ok(vars)
         })
         .transpose()?;
-    shared::precedence(precedence)
-        .and_then(|precedence| Layering::new(env, precedence))
-        .map_err(|failure| error(py, failure))
+    mode.layering(env).map_err(|failure| error(py, failure))
 }
 
-/// Where a request to one URL goes: `kind`, the one field that kind carries, and the engine
-/// that answered it.
-///
-/// `kind` is `"steps"`, `"pac"`, `"pac-inline"` or `"wpad"`. `steps` holds `"direct"` or
-/// proxy URLs with their credentials, so do not log it. `engine` is `"none"`, `"native"`
-/// or `"quickjs"`.
+/// `steps` holds `"direct"` or proxy URLs.
 #[pyclass(module = "proxy_watch", frozen, get_all, eq, hash)]
 #[derive(PartialEq, Eq, Hash)]
 pub struct Route {
@@ -116,16 +207,18 @@ impl TryFrom<Answer> for Route {
 
 #[pymethods]
 impl Route {
-    /// The kind, the one field it carries, and the engine. A password in a step or in the
-    /// PAC URL shows as `***`, since a repr reaches tracebacks and logs unasked; `steps` and
-    /// `pac_url` themselves keep it.
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let carried = match (&self.steps, &self.pac_url, &self.script) {
             (Some(steps), _, _) => {
-                let masked: Vec<String> = steps.iter().map(|step| masked_url(step)).collect();
+                let masked: Vec<String> = steps
+                    .iter()
+                    .map(|step| proxy_watch::masked_url(step))
+                    .collect();
                 format!(", steps={}", repr(py, masked)?)
             }
-            (_, Some(pac_url), _) => format!(", pac_url={}", repr(py, masked_url(pac_url))?),
+            (_, Some(pac_url), _) => {
+                format!(", pac_url={}", repr(py, proxy_watch::masked_url(pac_url))?)
+            }
             (_, _, Some(script)) => format!(", script=<{} chars>", script.chars().count()),
             _ => String::new(),
         };
@@ -162,14 +255,12 @@ fn to_python(py: Python<'_>, value: shared::Value) -> PyResult<Bound<'_, PyAny>>
     }
 }
 
-fn masked_url(step: &str) -> String {
-    match proxy_watch::Url::parse(step) {
-        Ok(mut url) if url.password().is_some() => {
-            // Refused only for a URL that cannot hold credentials, which this one does.
-            let _ = url.set_password(Some("***"));
-            url.into()
+fn seconds(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    match value.extract::<f64>() {
+        Err(err) if err.is_instance_of::<PyOverflowError>(value.py()) => {
+            Ok(if value.lt(0)? { f64::MIN } else { f64::MAX })
         }
-        _ => step.to_owned(),
+        other => other,
     }
 }
 
@@ -199,20 +290,36 @@ impl PacPolicy {
         resolve_dns: Option<bool>,
         allow_internal_addresses: Option<bool>,
         utc_offset_seconds: Option<i32>,
-        timeout: Option<f64>,
+        timeout: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let timeout_ms = match timeout {
+        let timeout_ms = match timeout.as_ref().map(seconds).transpose()? {
             None => None,
-            // Rounded up, so a positive budget never becomes none.
             Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
-                Some((seconds * 1000.0).ceil().min(u64::MAX as f64) as u64)
+                let ms = (seconds * 1000.0).ceil();
+                if ms > shared::MAX_TIMEOUT.as_millis() as f64 {
+                    return Err(error(
+                        py,
+                        Failure::new(
+                            FailureCode::InvalidArgValue,
+                            format!(
+                                "timeout {} is more than {} seconds",
+                                shared::shown_number(seconds),
+                                shared::MAX_TIMEOUT.as_secs()
+                            ),
+                        ),
+                    ));
+                }
+                Some(ms as u64)
             }
             Some(seconds) => {
                 return Err(error(
                     py,
                     Failure::new(
-                        "ERR_INVALID_ARG_VALUE",
-                        format!("timeout {seconds} is not a positive number of seconds"),
+                        FailureCode::InvalidArgValue,
+                        format!(
+                            "timeout {} is not a positive number of seconds",
+                            shared::shown_number(seconds)
+                        ),
                     ),
                 ));
             }
@@ -229,7 +336,6 @@ impl PacPolicy {
     }
 }
 
-/// Where a snapshot's answer came from, without the proxy addresses or credentials.
 #[pyclass(module = "proxy_watch", frozen, get_all, eq, hash)]
 #[derive(PartialEq, Eq, Hash)]
 pub struct Diagnostics {
@@ -238,26 +344,88 @@ pub struct Diagnostics {
     /// The sources that produced a configuration, highest precedence first.
     sources: Vec<String>,
     /// Sources that could not be read and were left out.
-    fallbacks: Vec<String>,
-    /// Values the sources held but the snapshot dropped (settings that silently stopped
-    /// applying), each as `"<kind> from <source>: <value>"`, credentials masked.
-    rejected: Vec<String>,
+    unreadable: Vec<String>,
+    /// Values the stores held but the snapshot dropped (settings that silently stopped
+    /// applying): from every source, from the settings beside the one in effect,
+    /// and values no setting can carry, such as a KDE `ProxyType` KDE does not know.
+    rejected: Vec<Rejected>,
+}
+
+/// One value a store held that a snapshot dropped.
+#[pyclass(module = "proxy_watch", frozen, get_all, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Rejected {
+    kind: String,
+    /// What the value was read as.
+    source: String,
+    /// The variable or key, such as `https_proxy`; `None` for `proxy-server` and
+    /// `bypass-list`.
+    key: Option<String>,
+    value: String,
+}
+
+impl From<shared::Rejected> for Rejected {
+    fn from(rejected: shared::Rejected) -> Self {
+        Self {
+            kind: rejected.kind,
+            source: rejected.source,
+            key: rejected.key,
+            value: rejected.value,
+        }
+    }
+}
+
+#[pymethods]
+impl Rejected {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "Rejected(kind={}, source={}, key={}, value={})",
+            repr(py, &self.kind)?,
+            repr(py, &self.source)?,
+            repr(py, &self.key)?,
+            repr(py, &self.value)?
+        ))
+    }
+}
+
+#[pyclass(module = "proxy_watch", frozen, get_all, eq)]
+#[derive(PartialEq)]
+pub struct Health {
+    /// Stores whose change notification could not be set up or was lost. A change there
+    /// arrives only by `poll_interval`. Entries are added, not removed.
+    degraded: Vec<String>,
+    /// At least one OS change notification is live. Once `False`, it stays `False`.
+    has_live_notifications: bool,
+    /// `poll_interval` in seconds as given to `watch()`, before it is raised to 0.2; `None`
+    /// without one.
+    poll_interval: Option<f64>,
+}
+
+#[pymethods]
+impl Health {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "Health(degraded={}, has_live_notifications={}, poll_interval={})",
+            repr(py, &self.degraded)?,
+            repr(py, self.has_live_notifications)?,
+            repr(py, self.poll_interval)?
+        ))
+    }
 }
 
 #[pymethods]
 impl Diagnostics {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!(
-            "Diagnostics(os_readable={}, sources={}, fallbacks={}, rejected={})",
+            "Diagnostics(os_readable={}, sources={}, unreadable={}, rejected={})",
             repr(py, self.os_readable)?,
             repr(py, &self.sources)?,
-            repr(py, &self.fallbacks)?,
-            repr(py, &self.rejected)?
+            repr(py, &self.unreadable)?,
+            repr(py, self.rejected.clone())?
         ))
     }
 }
 
-/// One reading of the proxy configuration.
 #[pyclass(module = "proxy_watch", frozen)]
 pub struct Snapshot {
     config: ProxyConfig,
@@ -266,7 +434,6 @@ pub struct Snapshot {
 
 #[pymethods]
 impl Snapshot {
-    /// The configuration on one line, passwords masked.
     fn __repr__(&self) -> String {
         format!(
             "<Snapshot os_readable={} {:?}>",
@@ -276,11 +443,12 @@ impl Snapshot {
     }
 
     /// The route for `url`. `pac` names who runs a PAC configuration: `"none"` (the
-    /// default), `"native"`, `"quickjs"` or `"auto"`, with `script`, `wpad` and `policy` as
-    /// the stub file describes. The GIL is released while an engine downloads or runs a
-    /// script. A URL with no host (`mailto:`, `file:`, `data:`) is `["direct"]` under every
-    /// choice.
-    #[pyo3(signature = (url, *, pac = None, script = None, wpad = false, policy = None))]
+    /// default), `"native"`, `"quickjs"` or `"auto"`, with `script`, `wpad`, `policy` and
+    /// `bypass` as the stub file describes. The GIL is released while an engine downloads or
+    /// runs a script. A URL with no host (`mailto:`, `file:`, `data:`) is `["direct"]` under
+    /// every choice.
+    #[pyo3(signature = (url, *, pac = None, script = None, wpad = false, policy = None, bypass = None))]
+    #[allow(clippy::too_many_arguments)]
     fn route(
         &self,
         py: Python<'_>,
@@ -289,22 +457,26 @@ impl Snapshot {
         script: Option<String>,
         wpad: bool,
         policy: Option<PyRef<'_, PacPolicy>>,
+        bypass: Option<&str>,
     ) -> PyResult<Route> {
         let policy = policy.map_or_else(proxy_watch::pac::PacPolicy::new, |policy| policy.0);
         shared::pac(pac)
             .and_then(|pac| shared::RouteOptions::new(pac, script, wpad, policy))
+            .and_then(|options| match bypass {
+                Some(bypass) => options.with_bypass(bypass),
+                None => Ok(options),
+            })
             .and_then(|options| py.detach(|| shared::route(&self.config, url, &options)))
             .and_then(Route::try_from)
             .map_err(|failure| error(py, failure))
     }
 
-    /// The whole configuration as plain dicts and lists, the stub file describes the
-    /// shape. A proxy's password, and one in a PAC URL, is in it as the value.
+    /// The whole configuration as plain dicts and lists, in the shape the stub file
+    /// describes.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         to_python(py, shared::describe(&self.config, self.os_readable))
     }
 
-    /// Which sources the snapshot came from.
     fn diagnostics(&self) -> Diagnostics {
         Diagnostics {
             os_readable: self.os_readable,
@@ -312,15 +484,18 @@ impl Snapshot {
                 .config
                 .sources
                 .iter()
-                .map(|(source, _)| shared::source_label(source))
+                .map(|record| shared::source_label(&record.source))
                 .collect(),
-            fallbacks: self
+            unreadable: self
                 .config
-                .fallbacks
+                .unreadable
                 .iter()
                 .map(shared::source_label)
                 .collect(),
-            rejected: shared::rejected(&self.config),
+            rejected: shared::rejected(&self.config)
+                .into_iter()
+                .map(Rejected::from)
+                .collect(),
         }
     }
 }
@@ -328,31 +503,30 @@ impl Snapshot {
 /// Read the OS settings and the environment once.
 ///
 /// `env` is the mapping to read `*_proxy` from, `os.environ` when omitted. `precedence`
-/// is `"before-system"` (the default), `"after-system"` or `"ignore"`.
+/// is `"before-system"` (the default), `"after-system"`, `"ignore"` or `"only"`, which
+/// reads no OS settings: the configuration is `env`'s alone, or `auto_config`'s. With
+/// `"only"` alone, and not beside `env`, `auto_config` is a PAC configuration of the
+/// caller's: `{"url": ...}` (`http:`, `https:` or `file:`) or `{"script": ...}` (up to
+/// 1 MiB), whose source is `caller`.
 #[pyfunction]
-#[pyo3(signature = (*, env = None, precedence = None))]
+#[pyo3(signature = (*, env = None, precedence = None, auto_config = None))]
 fn read(
     py: Python<'_>,
     env: Option<Bound<'_, PyAny>>,
     precedence: Option<&str>,
+    auto_config: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Snapshot> {
-    let layering = layering(py, env, precedence)?;
-    let captured = CapturedEnv::capture();
-    // Detached: the OS read can take seconds (macOS, a Linux sandbox), and other Python
-    // threads (an asyncio loop behind `asyncio.to_thread`, for one) run meanwhile.
+    let layering = layering(py, env, precedence, auto_config, false)?;
+    let captured = captured(py)?;
     let (config, os_readable) = py
-        .detach(|| shared::read_os(&captured))
+        .detach(|| layering.read(&captured))
         .map_err(|failure| error(py, failure))?;
     Ok(Snapshot {
-        config: layering.apply(config),
+        config,
         os_readable,
     })
 }
 
-// `on_change`, held here and nowhere else: the pump borrows it for each call. A reference
-// the pump held of its own would be invisible to the garbage collector, so a watcher whose
-// `on_change` reaches back to it (`self.watcher = watch(self.on_change)`) would never be
-// collected and its thread would never stop.
 type OnChange = Arc<Mutex<Option<Py<PyAny>>>>;
 
 /// A running watch. Use it as a context manager, or call `close()`.
@@ -361,7 +535,6 @@ pub struct Watcher {
     watch: shared::Watch,
     layering: Arc<Layering>,
     on_change: OnChange,
-    // A child of `fork` has none of the parent's threads to stop or wait for.
     pid: u32,
 }
 
@@ -369,19 +542,39 @@ impl Watcher {
     fn forked(&self) -> bool {
         self.pid != std::process::id()
     }
+
+    fn unforked(&self, py: Python<'_>) -> PyResult<()> {
+        if self.forked() {
+            return Err(error(
+                py,
+                Failure::new(
+                    FailureCode::Forked,
+                    "the watcher belongs to the parent process",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_on_change(&self, wait: bool) -> Option<Py<PyAny>> {
+        if wait {
+            self.on_change
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            self.on_change.try_lock().ok()?.take()
+        }
+    }
 }
 
 #[pymethods]
 impl Watcher {
-    /// The latest configuration, layered with the environment captured at the start. In a
-    /// child of `fork` it raises with `code` `ERR_FORKED`.
+    /// The latest configuration, layered with the environment captured at the start. After
+    /// `close()` it raises with `code` `ERR_WATCHER_CLOSED`, after the watch stops on its own
+    /// with `ERR_PROXY_WATCH`, and in a child of `fork` with `ERR_FORKED`.
     fn current(&self, py: Python<'_>) -> PyResult<Snapshot> {
-        if self.forked() {
-            return Err(error(
-                py,
-                Failure::new("ERR_FORKED", "the watcher belongs to the parent process"),
-            ));
-        }
+        self.unforked(py)?;
         let config = self.watch.current().map_err(|failure| error(py, failure))?;
         Ok(Snapshot {
             config: self.layering.apply(config),
@@ -389,16 +582,25 @@ impl Watcher {
         })
     }
 
+    /// Raises as `current()` does.
+    fn health(&self, py: Python<'_>) -> PyResult<Health> {
+        self.unforked(py)?;
+        let health = self.watch.health().map_err(|failure| error(py, failure))?;
+        Ok(Health {
+            degraded: health.degraded,
+            has_live_notifications: health.has_live_notifications,
+            poll_interval: health.poll_interval.map(|interval| interval.as_secs_f64()),
+        })
+    }
+
     /// Stop watching and wait for the watch thread. Safe to call more than once, and from
     /// `on_change`.
     fn close(&self, py: Python<'_>) {
-        if !self.forked() {
+        let forked = self.forked();
+        drop(self.take_on_change(!forked));
+        if !forked {
             py.detach(|| self.watch.close());
         }
-        self.on_change
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
     }
 
     fn __repr__(&self) -> String {
@@ -413,8 +615,6 @@ impl Watcher {
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        // The pump takes the lock only while it holds the GIL, which the collector holds
-        // now, so this does not wait; a lock that cannot be taken is skipped, not waited on.
         if let Ok(on_change) = self.on_change.try_lock()
             && let Some(on_change) = on_change.as_ref()
         {
@@ -424,9 +624,7 @@ impl Watcher {
     }
 
     fn __clear__(&self) {
-        if let Ok(mut on_change) = self.on_change.try_lock() {
-            on_change.take();
-        }
+        drop(self.take_on_change(false));
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -444,6 +642,7 @@ impl Drop for Watcher {
         if !self.forked() {
             self.watch.close_in_background();
         }
+        drop(self.take_on_change(false));
     }
 }
 
@@ -451,12 +650,17 @@ impl Drop for Watcher {
 /// of the watcher's own. A watch that stops on its own calls it a last time with
 /// `ERR_PROXY_WATCH`.
 ///
-/// `env` and `precedence` are as for `read()`, captured once. `poll_interval` (seconds)
-/// also re-reads on that interval; it is required where the OS gives no change notification
-/// (a Flatpak or Snap sandbox, iOS, Android below API 26 or where in-memory code loading is
-/// refused, or a Linux session without a D-Bus session bus). Anything under 0.2, zero
-/// included, is raised to 0.2; `None` turns the timer off. A negative, infinite or NaN
-/// value raises `ValueError`, and an `on_change` that is not callable `TypeError`.
+/// `env` and `precedence` are as for `read()`, captured once; `"only"` raises with `code`
+/// `ERR_INVALID_ARG_VALUE`, as it reads nothing to watch. `poll_interval` (seconds)
+/// also re-reads on that interval. Without it, where the OS gives no change notification, a
+/// watch fails to start (iOS, Android below API 26 or where in-memory code loading is
+/// refused) or starts and keeps the first settings it reads (a Flatpak or Snap sandbox, a
+/// Linux process that cannot open the D-Bus session bus). On GNOME the
+/// interval helps that process only while its `XDG_RUNTIME_DIR` is the desktop session's:
+/// with another one, or none, dconf keeps answering with the values the process first
+/// read. Anything under 0.2, zero included, is raised to 0.2, and anything past the longest
+/// wait the OS's timer takes is that wait; `None` turns the timer off. A negative, infinite or NaN value raises
+/// `InvalidArgValueError`, a `ValueError`, and an `on_change` that is not callable `TypeError`.
 /// `on_change` can run before this returns.
 #[pyfunction]
 #[pyo3(signature = (on_change, *, env = None, precedence = None, poll_interval = None))]
@@ -465,18 +669,31 @@ fn watch(
     on_change: Py<PyAny>,
     env: Option<Bound<'_, PyAny>>,
     precedence: Option<&str>,
-    poll_interval: Option<f64>,
+    poll_interval: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Watcher> {
-    // Checked here, or every change would end in an unraisable `TypeError` on the watch's
-    // thread instead of one exception where the mistake was made.
     if !on_change.bind(py).is_callable() {
         return Err(PyTypeError::new_err("on_change must be callable"));
     }
-    let layering = Arc::new(layering(py, env, precedence)?);
+    let layering = Arc::new(layering(py, env, precedence, None, true)?);
     let poll_interval = poll_interval
-        .map(Duration::try_from_secs_f64)
-        .transpose()
-        .map_err(|error| PyValueError::new_err(format!("poll_interval: {error}")))?;
+        .as_ref()
+        .map(seconds)
+        .transpose()?
+        .map(|seconds| {
+            (seconds.is_finite() && seconds >= 0.0)
+                .then(|| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
+                .ok_or_else(|| {
+                    let shown = shared::shown_number(seconds);
+                    error(
+                        py,
+                        Failure::new(
+                            FailureCode::InvalidArgValue,
+                            format!("poll_interval {shown} is not a finite number of 0 or more"),
+                        ),
+                    )
+                })
+        })
+        .transpose()?;
     let delivered = Arc::clone(&layering);
     let on_change: OnChange = Arc::new(Mutex::new(Some(on_change)));
     let lent = Arc::clone(&on_change);
@@ -484,8 +701,10 @@ fn watch(
         if FINALIZING.load(Ordering::SeqCst) {
             return false;
         }
-        Python::attach(|py| {
-            // Cleared by `close()` or by the collector: the watcher is gone.
+        Python::try_attach(|py| {
+            if FINALIZING.load(Ordering::SeqCst) {
+                return false;
+            }
             let Some(on_change) = lent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -497,7 +716,6 @@ fn watch(
             let args = match value {
                 Ok(config) => Snapshot {
                     config: delivered.apply(config),
-                    // A change arrives only where the OS had settings to watch.
                     os_readable: true,
                 }
                 .into_pyobject(py)
@@ -509,8 +727,9 @@ fn watch(
             }
             true
         })
+        .unwrap_or(false)
     };
-    let captured = CapturedEnv::capture();
+    let captured = captured(py)?;
     let watch = py
         .detach(|| shared::Watch::start(poll_interval, &captured, "proxy-watch-python", deliver))
         .map_err(|failure| error(py, failure))?;
@@ -531,9 +750,12 @@ fn _finalizing() {
 fn proxy_watch_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("ProxyWatchError", py.get_type::<ProxyWatchError>())?;
+    m.add("InvalidArgValueError", invalid_arg_value_error(py)?)?;
     m.add_class::<Route>()?;
     m.add_class::<PacPolicy>()?;
     m.add_class::<Diagnostics>()?;
+    m.add_class::<Rejected>()?;
+    m.add_class::<Health>()?;
     m.add_class::<Snapshot>()?;
     m.add_class::<Watcher>()?;
     m.add_function(wrap_pyfunction!(read, m)?)?;

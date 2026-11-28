@@ -13,3 +13,6 @@ crate-type = ["staticlib", "cdylib"]
 [dependencies]
 proxy-watch = { path = "../..", default-features = false }
 proxy-watch-shared = { path = "../shared" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

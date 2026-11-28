@@ -7,7 +7,7 @@ name = "proxy-watch"
 version = "0.2.1"
 description = "The operating system's proxy settings, layered with *_proxy, and the route each URL takes under them, for Python"
 readme = "README.md"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND Unicode-3.0 AND Zlib AND ISC AND CC0-1.0"
 # Written by `cargo xtask stage-licenses python <target> bindings/python` before a build;
 # THIRD-PARTY-LICENSES.txt differs by target, so each wheel carries its own.
 license-files = ["LICENSE-*", "THIRD-PARTY-LICENSES*"]
@@ -29,6 +29,7 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/gnoays/proxy-watch"
 Issues = "https://github.com/gnoays/proxy-watch/issues"
+Funding = "https://github.com/sponsors/gnoays"
 
 [tool.maturin]
 module-name = "proxy_watch"

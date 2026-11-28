@@ -1,4 +1,3 @@
-// Builds the addon with Cargo and copies it to `proxy-watch.node` beside this file.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
