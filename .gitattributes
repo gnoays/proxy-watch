@@ -2,3 +2,4 @@
 bindings/about.hbs text eol=lf
 # Kept byte for byte as the upstream repositories hold them.
 bindings/licenses/** -text
+bindings/node/index.js linguist-generated
