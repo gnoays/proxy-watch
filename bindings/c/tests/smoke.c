@@ -1,10 +1,9 @@
-/* Links against the built library through the header alone and exits non-zero on any
- * mismatch between the two. On Linux it also watches a private KDE configuration change. */
 #ifdef __linux__
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -25,24 +24,25 @@ struct change {
     pthread_cond_t done;
     pw_watch *watch;
     int status;
-    int step; /* the first step to http://a.example/ after the change */
+    int step;
     int calls;
 };
 
-/* Reads the new settings, then closes its own watch, which must return without waiting
- * for this thread. */
 static void on_change(void *userdata, int status) {
     struct change *change = userdata;
     pw_context *context = NULL;
     pw_route *route = NULL;
     int step = -1;
-    if (pw_watch_current(change->watch, &context) == PW_OK &&
+    pthread_mutex_lock(&change->lock);
+    pw_watch *watch = change->watch;
+    pthread_mutex_unlock(&change->lock);
+    if (pw_watch_current(watch, &context) == PW_OK &&
         pw_resolve(context, "http://a.example/", &route) == PW_OK) {
         step = pw_route_step_kind(route, 0);
     }
     pw_route_free(route);
     pw_context_free(context);
-    pw_watch_close(change->watch);
+    pw_watch_close(watch);
     pthread_mutex_lock(&change->lock);
     change->status = status;
     change->step = step;
@@ -60,7 +60,6 @@ static int write_kioslaverc(const char *dir, const char *body) {
     return fclose(file) == 0;
 }
 
-/* KDE's store is a file, so a private XDG_CONFIG_HOME makes the change hermetic. */
 static int watch_a_change(void) {
     char dir[] = "/tmp/pw-smoke-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
@@ -90,12 +89,15 @@ static int watch_a_change(void) {
     CHECK(change.status == PW_OK);
     CHECK(change.step == PW_STEP_HTTP);
     pthread_mutex_unlock(&change.lock);
+
+    char path[sizeof dir + sizeof "/kioslaverc"];
+    snprintf(path, sizeof path, "%s/kioslaverc", dir);
+    CHECK(unlink(path) == 0 && rmdir(dir) == 0);
     return 0;
 }
 #endif
 
 int main(void) {
-    /* First, while no other thread could be reading the environment it sets. */
 #ifdef __linux__
     if (watch_a_change() != 0) return 1;
 #endif
@@ -158,6 +160,36 @@ int main(void) {
     CHECK(pw_resolve_ex(context, "https://a.example/", NULL, &route) == PW_OK);
     pw_route_free(route);
     CHECK(pw_route_engine(NULL) == -1);
+
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.bypass = ".example";
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_OK);
+    CHECK(pw_route_step_kind(route, 0) == PW_STEP_DIRECT);
+    pw_route_free(route);
+    options.bypass = "[::1";
+    route = NULL;
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_ERR_INVALID_ARGUMENT);
+    CHECK(route == NULL);
+
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.timeout_ms = 60001;
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_ERR_INVALID_ARGUMENT);
+    options.timeout_ms = 0;
+    options.utc_offset_seconds = 86400;
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_ERR_INVALID_ARGUMENT);
+    options.utc_offset_seconds = 0;
+    options.script = "function FindProxyForURL() { return 'DIRECT'; }";
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_ERR_INVALID_ARGUMENT);
+    options.script = NULL;
+    options.my_ip_address = "not an address";
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_ERR_INVALID_ARGUMENT);
+    options.my_ip_address = NULL;
+    options.resolve_dns = 1;
+    options.allow_internal_addresses = 1;
+    CHECK(pw_resolve_ex(context, "https://a.example/", &options, &route) == PW_OK);
+    pw_route_free(route);
 
     CHECK(strstr(pw_describe(context), "secret") == NULL);
     CHECK(pw_rejected_text(context, pw_rejected_len(context)) == NULL);

@@ -17,3 +17,6 @@ proxy-watch-shared = { path = "../shared" }
 
 [build-dependencies]
 napi-build = "2"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

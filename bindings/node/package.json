@@ -8,6 +8,10 @@
     "url": "git+https://github.com/gnoays/proxy-watch.git",
     "directory": "bindings/node"
   },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/gnoays"
+  },
   "keywords": [
     "proxy",
     "pac",

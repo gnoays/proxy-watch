@@ -11,6 +11,8 @@ pw_context *context = NULL;
 pw_route *route = NULL;
 if (pw_context_open(PW_PRECEDENCE_BEFORE_SYSTEM, &context) == PW_OK &&
     pw_resolve(context, "https://example.com/", &route) == PW_OK) {
+    if (pw_route_kind(route) != PW_ROUTE_STEPS)
+        puts("PAC or WPAD: pw_route_pac names what to run, or use pw_resolve_ex");
     for (size_t i = 0; i < pw_route_len(route); i++)
         puts(pw_route_uri(route, i)); /* "direct" or a proxy URL without credentials */
 }
