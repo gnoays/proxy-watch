@@ -24,7 +24,7 @@
 //! **Unverified:** nothing here makes `reqwest` call the closure.
 //! **Risk:** a `reqwest` that resolved the closure once, at build time, would still compile
 //! and print the same lines, and the client would stop following the OS.
-//! **Symptom:** a proxy changed after the `Client` was built is never used. To check, count
+//! **Symptom:** a proxy changed after the `Client` was built is not used. To check, count
 //! calls in `pick_proxy` while sending a request to a local port nothing listens on.
 
 use std::future::poll_fn;
@@ -46,7 +46,6 @@ fn pick_proxy(config: &ProxyConfig, url: &Url) -> Option<Url> {
     match resolve(config, url) {
         Ok(steps) => steps.first().and_then(ProxyStep::to_url),
         Err(error) => {
-            // `url` is every URL the application requests, and it can carry a token.
             eprintln!(
                 "cannot resolve a proxy for {}: {error}",
                 without_credentials(url)
@@ -69,13 +68,11 @@ fn without_credentials(url: &Url) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Read once: `std::env::set_var` is off limits while a watcher is alive.
     let env = ProxyEnv::from_env()?;
     let mut watcher = ProxyWatcher::new()?;
     let merge = move |os: ProxyConfig| os.with_env(&env, EnvPrecedence::BeforeSystem);
     let shared = Arc::new(RwLock::new(merge(watcher.current())));
 
-    // `ProxyWatcher` needs no async runtime; a thread and `block_on` are enough.
     let updates = Arc::clone(&shared);
     std::thread::spawn(move || {
         while let Some(item) =
@@ -85,7 +82,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 WatchEvent::Snapshot { state, .. } => {
                     *updates.write().expect("lock is never poisoned") = merge(state.config);
                 }
-                // The client keeps routing on the last good configuration.
                 WatchEvent::Error { error, .. } => {
                     eprintln!("proxy watch error; routing on the last good snapshot: {error}");
                 }
@@ -96,7 +92,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let for_proxy = Arc::clone(&shared);
     let proxy = reqwest::Proxy::custom(move |url| {
-        // No `expect`: this runs inside the client, on whichever thread makes a request.
         let Ok(config) = for_proxy.read() else {
             eprintln!(
                 "the proxy snapshot lock is poisoned; {} goes direct",
@@ -109,10 +104,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _client = reqwest::Client::builder().proxy(proxy).build()?;
 
     let config = shared.read().expect("lock is never poisoned");
-    println!("effective: {:?}", config.effective);
+    println!("effective: {:?}", config.effective());
     println!("sources:");
-    for (source, mode) in &config.sources {
-        println!("  {source:?} -> {mode:?}");
+    for record in &config.sources {
+        println!("  {:?} -> {:?}", record.source, record.settings);
     }
     println!();
     for input in [

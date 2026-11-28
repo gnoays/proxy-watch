@@ -1,0 +1,25 @@
+name: Release gate
+description: >-
+  Fails unless the commit being released is on main and a CI run passed on it, either a push
+  run or a dispatch that ran every job. Needs a checkout with main's history (fetch-depth 0)
+  and the job permission actions read.
+runs:
+  using: composite
+  steps:
+    - name: The commit is on main, and CI passed there
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::$GITHUB_REF_NAME is not on main"
+          exit 1
+        fi
+        runs=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success \
+          --json event,displayTitle \
+          --jq '[.[] | select(.event == "push" or .displayTitle == "CI (all, all)")] | length')
+        if [ "$runs" -lt 1 ]; then
+          echo "::error::no successful CI run for $GITHUB_SHA"
+          exit 1
+        fi

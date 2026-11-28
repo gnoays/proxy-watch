@@ -1,11 +1,3 @@
-//! `pac-quickjs`: PAC on QuickJS (`rquickjs`). Hostfns in [`super::hostfn`].
-//!
-//! The PAC host functions only: no fetch/XHR/FS; `rquickjs` without its `loader` feature
-//! has no module loader and no `std`/`os` objects to leave out. The engine can be
-//! stopped: the wall-clock deadline is checked from inside the interpreter, the
-//! regular-expression matcher included, and the parser checks the native stack instead of
-//! overflowing it.
-
 use std::time::Instant;
 
 use rquickjs::context::EvalOptions;
@@ -21,31 +13,33 @@ use super::policy::PacPolicy;
 use super::result::parse_find_proxy_result;
 use super::{PacEvaluator, PacScript, budget, hostfn};
 
-// Heap for one evaluation. PAC scripts are a few kilobytes of string tests; this is room
-// for a large one many times over, and a script that allocates past it gets an exception
-// instead of the host's memory. `rquickjs`'s `rust-alloc` and `allocator`
-// features make the limit a no-op, and Cargo unions features across the build, so a
-// dependent that turns either on removes it.
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-// Native stack the interpreter and the parser may use before they raise `RangeError`. It is
-// measured from where the runtime is created, and with `PacPolicy::with_timeout(None)` that
-// is the caller's own thread (1 MiB on a Windows main thread), so it stays well under that.
+const NO_ENTRY_POINT: &str = "the PAC script defines no FindProxyForURL function on its global \
+                              object (a `let` or `const` declaration does not put one there)";
+
 const STACK_LIMIT: usize = 256 * 1024;
 
-/// [`PacEvaluator`] on QuickJS. Prefers `FindProxyForURL`; `FindProxyForURLEx` only if it
-/// is the sole entry point (Ex-only hostfns are not registered).
+/// [`PacEvaluator`] on QuickJS. Calls `FindProxyForURL` if it is a function, and
+/// `FindProxyForURLEx` only when `FindProxyForURL` is not. The host functions of the `Ex` set
+/// are not registered.
 ///
-/// Of [`PacPolicy`]'s limits it honours the timeout, and enforces it: a script still
-/// running at the deadline is interrupted, so the evaluation thread is free for the next
-/// evaluation when the call returns, unless the script is inside a host function then, such
-/// as `dnsResolve` waiting on the system resolver, which holds the thread until it returns. A fixed 64 MiB heap and a fixed 256
-/// KiB native stack bound the script, and a script that exceeds either gets an exception
-/// rather than aborting the process. The heap bound holds only while nothing in the build
-/// turns on `rquickjs`'s `rust-alloc` or `allocator` feature, which removes it. The entry
-/// point is read off the global object: a `function` or `var` declaration puts it there, a
-/// `let` or `const` one does not. The host-function settings (DNS, internal addresses,
-/// `myIpAddress`, the clock and the UTC offset) all apply.
+/// Of [`PacPolicy`]'s limits it enforces the timeout. A script still running at the
+/// deadline is interrupted when it next runs bytecode or a regular expression, so the call
+/// returns at the deadline either way. Until the interrupt lands, the thread stays busy.
+/// That lasts while the script waits in a host function such as `dnsResolve` on the system
+/// resolver, or runs inside a built-in that does not check for the interrupt: a single
+/// `'a'.repeat(1 << 18).indexOf(...)` with a long near-match needle can compute for minutes.
+/// Such a thread gives its slot back at the deadline and counts against a separate overdue
+/// limit, so later calls keep running; once that limit is full too, slots stay taken. A
+/// script that is not trusted belongs in `pac-subprocess`, which kills its worker at the
+/// deadline. A fixed 64 MiB heap and 256 KiB native stack bound the script, which gets an
+/// exception
+/// instead of aborting the process. The heap limit is removed if anything in the build turns
+/// on `rquickjs`'s `rust-alloc` or `allocator` feature. The entry point is read from the
+/// global object: a `function` or `var` declaration puts it there, a `let` or `const` one
+/// does not. The host-function settings (DNS, internal addresses, `myIpAddress`, the clock
+/// and the UTC offset) all apply.
 ///
 /// ```
 /// # #[cfg(pac_quickjs)] {
@@ -67,13 +61,11 @@ pub struct QuickJsEvaluator {
 }
 
 impl QuickJsEvaluator {
-    /// Build an evaluator that runs scripts under `policy`.
     #[must_use]
     pub fn new(policy: PacPolicy) -> Self {
         Self { policy }
     }
 
-    /// The policy this evaluator applies.
     #[must_use]
     pub fn policy(&self) -> &PacPolicy {
         &self.policy
@@ -82,13 +74,8 @@ impl QuickJsEvaluator {
 
 impl PacEvaluator for QuickJsEvaluator {
     fn evaluate(&self, script: &PacScript, url: &Url, host: &str) -> Result<Vec<ProxyStep>, Error> {
-        // Idempotent, and repeated here because this impl is reachable without going
-        // through `pac::evaluate_with_host`; see `PacEvaluator::evaluate`'s doc.
         let url = &crate::pac::sanitize_url(url);
         let policy = self.policy;
-        // The thread and its slot stay even though the script can be interrupted: the
-        // interrupt is not checked while a host function runs, and `dnsResolve` with DNS
-        // enabled can sit in the system resolver past the deadline.
         match policy.timeout() {
             Some(timeout) => {
                 let (source, url, host) = (
@@ -96,9 +83,6 @@ impl PacEvaluator for QuickJsEvaluator {
                     url.as_str().to_owned(),
                     host.to_owned(),
                 );
-                // The interrupt and the caller's wait end at the same instant, and whichever
-                // is first decides the answer. A failure at or past the deadline is the
-                // interrupt, and is reported as the timeout it is.
                 budget::run_with_timeout(timeout, &budget::SLOTS, move |deadline| {
                     run(&source, &url, &host, policy, deadline).map_err(|error| match deadline {
                         Some(deadline) if Instant::now() >= deadline => {
@@ -113,8 +97,6 @@ impl PacEvaluator for QuickJsEvaluator {
     }
 }
 
-// Build a runtime, load the script, call `FindProxyForURL` and parse the answer, stopping
-// the script at `deadline`.
 fn run(
     source: &str,
     url: &str,
@@ -125,7 +107,6 @@ fn run(
     parse_find_proxy_result(&run_raw(source, url, host, policy, deadline)?)
 }
 
-// `run` up to the string `FindProxyForURL` returned, unparsed.
 pub(super) fn run_raw(
     source: &str,
     url: &str,
@@ -149,17 +130,12 @@ pub(super) fn run_raw(
             Error::pac_evaluation(format!("could not install the PAC host functions: {error}"))
         })?;
 
-        // Sloppy, as a browser loads a PAC file: `rquickjs`'s default options are strict,
-        // which turns an undeclared assignment (common in hand-written PAC files) into a
-        // `ReferenceError` and the whole script into an evaluation failure.
         let mut options = EvalOptions::default();
         options.strict = false;
         ctx.eval_with_options::<(), _>(source, options)
             .catch(&ctx)
             .map_err(|error| failure("the PAC script failed to load", &ctx, error))?;
 
-        // Reading the entry point can throw (an accessor or `Proxy` trap under the name);
-        // that is propagated rather than read as absence.
         let globals = ctx.globals();
         let mut callee = None;
         for name in ["FindProxyForURL", "FindProxyForURLEx"] {
@@ -173,32 +149,28 @@ pub(super) fn run_raw(
             }
         }
         let Some(callee) = callee else {
-            return Err(Error::pac_evaluation(
-                "the PAC script defines no FindProxyForURL function on its global object \
-                 (a `let` or `const` declaration does not put one there)",
-            ));
+            return Err(Error::pac_evaluation(NO_ENTRY_POINT));
         };
 
         let returned: Value = callee
             .call((url, host))
             .catch(&ctx)
             .map_err(|error| failure("FindProxyForURL failed", &ctx, error))?;
-        let text = Coerced::<String>::from_js(&ctx, returned)
+        let Some(returned) = returned.as_string() else {
+            return Err(Error::pac_invalid_result(format!(
+                "a {} instead of a string",
+                returned.type_name()
+            )));
+        };
+        let text = returned
+            .to_string()
             .catch(&ctx)
-            .map_err(|error| {
-                failure(
-                    "FindProxyForURL returned a value that is not a string",
-                    &ctx,
-                    error,
-                )
-            })?
-            .0;
+            .map_err(|error| failure("reading the FindProxyForURL answer failed", &ctx, error))?;
 
         Ok(text)
     })
 }
 
-// What the script threw, as text for `Error::pac_evaluation` to mask and sanitize.
 fn failure<'js>(what: &str, ctx: &Ctx<'js>, error: CaughtError<'js>) -> Error {
     let detail = match error {
         CaughtError::Exception(exception) => exception.message().unwrap_or_default(),
@@ -209,19 +181,42 @@ fn failure<'js>(what: &str, ctx: &Ctx<'js>, error: CaughtError<'js>) -> Error {
     Error::pac_evaluation(format!("{what}: {detail}"))
 }
 
-// Argument as a string, a missing one read as `""`.
 fn text(arg: Opt<Coerced<String>>) -> String {
-    arg.0.map(|text| text.0).unwrap_or_default()
+    arg.0
+        .map_or_else(|| String::from("undefined"), |text| text.0)
 }
 
-// The longest call `dateRange` or `timeRange` answers: a full day-month-year or
-// hour-minute-second range, then `GMT`.
+fn host_arg(arg: Opt<Value<'_>>) -> rquickjs::Result<(String, bool)> {
+    let Some(value) = arg.0 else {
+        return Ok((String::from("undefined"), false));
+    };
+    let is_string = value.is_string();
+    let ctx = value.ctx().clone();
+    Ok((Coerced::<String>::from_js(&ctx, value)?.0, is_string))
+}
+
+fn strict_text<'js>(
+    ctx: &Ctx<'js>,
+    function: &str,
+    arg: Opt<Value<'js>>,
+) -> rquickjs::Result<String> {
+    match arg.0.as_ref().and_then(Value::as_string) {
+        Some(text) => text.to_string(),
+        None => Err(rquickjs::Exception::throw_type(
+            ctx,
+            &format!("{function} takes a string"),
+        )),
+    }
+}
+
+fn string_arg(arg: Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
+    arg.0
+        .and_then(|value| value.as_string().map(rquickjs::String::to_string))
+        .transpose()
+}
+
 const MAX_RANGE_ARGS: usize = 7;
 
-// The range functions' arguments as strings, or `None` for a list too long to answer.
-// The count is checked before any conversion: a Rust `String` sits outside the QuickJS
-// memory limit, so `timeRange.apply(null, Array(10000).fill(s))` with one shared 1 MiB
-// `s` would otherwise ask the host for 10 GiB before the call could say `false`.
 fn texts<'js>(args: Rest<Value<'js>>) -> rquickjs::Result<Option<Vec<String>>> {
     if args.0.len() > MAX_RANGE_ARGS {
         return Ok(None);
@@ -233,20 +228,33 @@ fn texts<'js>(args: Rest<Value<'js>>) -> rquickjs::Result<Option<Vec<String>>> {
         .map(Some)
 }
 
-// Install the PAC host functions on the global object.
 fn register_host_functions<'js>(ctx: &Ctx<'js>, policy: PacPolicy) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let bind = |name: &str, function: Function<'js>| globals.set(name, function);
 
     bind(
         "isPlainHostName",
-        Function::new(ctx.clone(), |host| hostfn::is_plain_host_name(&text(host)))?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, host: Opt<Value<'js>>| -> rquickjs::Result<bool> {
+                let host = strict_text(&ctx, "isPlainHostName", host)?;
+                Ok(hostfn::is_plain_host_name(&host))
+            },
+        )?,
     )?;
     bind(
         "dnsDomainIs",
-        Function::new(ctx.clone(), |host, domain| {
-            hostfn::dns_domain_is(&text(host), &text(domain))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             host: Opt<Value<'js>>,
+             domain: Opt<Value<'js>>|
+             -> rquickjs::Result<bool> {
+                let host = strict_text(&ctx, "dnsDomainIs", host)?;
+                let domain = strict_text(&ctx, "dnsDomainIs", domain)?;
+                Ok(hostfn::dns_domain_is(&host, &domain))
+            },
+        )?,
     )?;
     bind(
         "localHostOrDomainIs",
@@ -256,27 +264,36 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, policy: PacPolicy) -> rquickjs::
     )?;
     bind(
         "isResolvable",
-        Function::new(ctx.clone(), move |host| {
-            hostfn::is_resolvable(&text(host), &policy)
+        Function::new(ctx.clone(), move |host| -> rquickjs::Result<bool> {
+            Ok(string_arg(host)?.is_some_and(|host| hostfn::is_resolvable(&host, &policy)))
         })?,
     )?;
     bind(
         "isInNet",
-        Function::new(ctx.clone(), move |host, pattern, mask| {
-            hostfn::is_in_net(&text(host), &text(pattern), &text(mask), &policy)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |host, pattern, mask| -> rquickjs::Result<bool> {
+                let (host, is_string) = host_arg(host)?;
+                let (pattern, mask) = (text(pattern), text(mask));
+                Ok(if is_string {
+                    hostfn::is_in_net(&host, &pattern, &mask, &policy)
+                } else {
+                    hostfn::is_in_net_unresolved(&host, &pattern, &mask)
+                })
+            },
+        )?,
     )?;
     bind(
         "dnsResolve",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, host| -> rquickjs::Result<Value<'js>> {
-                Ok(match hostfn::dns_resolve(&text(host), &policy) {
+                let address =
+                    string_arg(host)?.and_then(|host| hostfn::dns_resolve(&host, &policy));
+                Ok(match address {
                     Some(address) => {
                         rquickjs::String::from_str(ctx, &address.to_string())?.into_value()
                     }
-                    // The PAC contract is `null`, not `undefined`: scripts test it with
-                    // `if (ip == null)`, and only `===` tells the two apart.
                     None => Value::new_null(ctx),
                 })
             },
@@ -290,9 +307,13 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, policy: PacPolicy) -> rquickjs::
     )?;
     bind(
         "dnsDomainLevels",
-        Function::new(ctx.clone(), |host| {
-            hostfn::dns_domain_levels(&text(host)) as f64
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, host: Opt<Value<'js>>| -> rquickjs::Result<f64> {
+                let host = strict_text(&ctx, "dnsDomainLevels", host)?;
+                Ok(hostfn::dns_domain_levels(&host) as f64)
+            },
+        )?,
     )?;
     bind(
         "shExpMatch",
@@ -330,9 +351,13 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, policy: PacPolicy) -> rquickjs::
     )?;
     bind(
         "convert_addr",
-        Function::new(ctx.clone(), |address| {
-            f64::from(hostfn::convert_addr(&text(address)))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, address: Opt<Value<'js>>| -> rquickjs::Result<f64> {
+                let address = strict_text(&ctx, "convert_addr", address)?;
+                Ok(f64::from(hostfn::convert_addr(&address)))
+            },
+        )?,
     )?;
     Ok(())
 }
@@ -349,8 +374,6 @@ mod tests {
         QuickJsEvaluator::new(policy).evaluate(&PacScript::new(source), &url, &host)
     }
 
-    // `run` on the test's own thread with a deadline, so the only thing that can end an
-    // endless script is the interrupt: no abandoned thread, no `recv_timeout` giving up.
     fn run_until(source: &str, budget: Duration) -> Result<Vec<ProxyStep>, Error> {
         run(
             source,
@@ -372,8 +395,170 @@ mod tests {
         assert_eq!(result, vec![ProxyStep::Direct]);
     }
 
-    // PAC files are written for browsers, which load them as ordinary (sloppy) scripts: an
-    // undeclared assignment creates a global, and a legacy octal literal is a number.
+    #[test]
+    fn only_a_string_host_is_looked_up_in_dns() {
+        let policy = PacPolicy::new()
+            .with_dns_resolution(true)
+            .with_internal_addresses(true);
+        let hits = |host: &str, expected: &str| {
+            steps(
+                &format!(
+                    "function FindProxyForURL(url, host) {{
+                        var named = {host};
+                        var hits = [
+                            isInNet(named, '127.0.0.0', '255.0.0.0'),
+                            isResolvable(named),
+                            dnsResolve(named) !== null,
+                        ];
+                        return hits.join(',') === '{expected}' ? 'DIRECT' : 'PROXY no:1';
+                    }}"
+                ),
+                "http://example.com/",
+                policy,
+            )
+            .unwrap()
+                == [ProxyStep::Direct]
+        };
+        assert!(hits("'localhost'", "true,true,true"));
+        assert!(hits(
+            "({ toString: function () { return 'localhost'; } })",
+            "false,false,false"
+        ));
+        assert!(hits(
+            "({ toString: function () { return '127.0.0.1'; } })",
+            "true,false,false"
+        ));
+        assert!(hits("null", "false,false,false"));
+    }
+
+    #[test]
+    fn a_host_that_has_no_string_form_is_not_looked_up_and_not_converted() {
+        let result = steps(
+            "function FindProxyForURL(url, host) {
+                var odd = [Symbol(), Object.create(null)];
+                var hits = odd.map(function (named) {
+                    return isResolvable(named) || dnsResolve(named) !== null;
+                });
+                return hits.join(',') === 'false,false' ? 'DIRECT' : 'PROXY no:1';
+            }",
+            "http://example.com/",
+            PacPolicy::new().with_dns_resolution(true),
+        )
+        .unwrap();
+        assert_eq!(result, vec![ProxyStep::Direct]);
+    }
+
+    #[test]
+    fn a_domain_test_of_a_failed_lookup_is_an_error_not_a_direct_route() {
+        for test in [
+            "dnsDomainIs(dnsResolve(host), '')",
+            "dnsDomainIs(host, dnsResolve(host))",
+            "convert_addr(dnsResolve(host)) == 0",
+        ] {
+            let error = steps(
+                &format!(
+                    "function FindProxyForURL(url, host) {{
+                        if ({test}) return 'DIRECT';
+                        return 'PROXY p:1';
+                    }}"
+                ),
+                "http://unresolvable.invalid/",
+                PacPolicy::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::PacEvaluation { .. }),
+                "{test}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_undefined_host_or_domain_is_an_error_not_a_direct_route() {
+        for test in [
+            "isPlainHostName(undefined)",
+            "dnsDomainIs(host, missing)",
+            "dnsDomainIs(undefined, '')",
+            "dnsDomainLevels(undefined) == 0",
+        ] {
+            let error = steps(
+                &format!(
+                    "function FindProxyForURL(url, host) {{
+                        var missing;
+                        if ({test}) return 'DIRECT';
+                        return 'PROXY p:1';
+                    }}"
+                ),
+                "http://example.com/",
+                PacPolicy::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::PacEvaluation { .. }),
+                "{test}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_domain_level_count_of_a_failed_lookup_is_an_error_not_a_direct_route() {
+        let error = steps(
+            "function FindProxyForURL(url, host) {
+                if (dnsDomainLevels(dnsResolve(host)) == 0) return 'DIRECT';
+                return 'PROXY p:1';
+            }",
+            "http://unresolvable.invalid/",
+            PacPolicy::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::PacEvaluation { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_plain_host_name_test_of_a_failed_lookup_is_an_error_not_a_direct_route() {
+        let error = steps(
+            "function FindProxyForURL(url, host) {
+                if (isPlainHostName(dnsResolve(host))) return 'DIRECT';
+                return 'PROXY p:1';
+            }",
+            "http://unresolvable.invalid/",
+            PacPolicy::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::PacEvaluation { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn only_the_empty_answer_is_direct_among_answers_that_name_nothing() {
+        let answer = |body: &str| {
+            steps(
+                &format!("function FindProxyForURL(url, host) {{ return {body}; }}"),
+                "http://example.com/",
+                PacPolicy::new(),
+            )
+        };
+        assert_eq!(answer("''").unwrap(), [ProxyStep::Direct]);
+        for body in [
+            "'   '",
+            "';'",
+            "'NONSENSE'",
+            "'PROXY'",
+            "undefined",
+            "null",
+            "42",
+            "[]",
+            "[null]",
+            "['DIRECT']",
+            "new String('')",
+            "{ toString() { return ''; } }",
+        ] {
+            assert!(
+                matches!(answer(body), Err(Error::PacInvalidResult { .. })),
+                "{body}"
+            );
+        }
+    }
+
     #[test]
     fn a_script_loads_as_a_sloppy_script_as_browsers_load_it() {
         let result = steps(
@@ -458,31 +643,36 @@ mod tests {
         assert_eq!(result[0].endpoint().unwrap().port, 13);
     }
 
-    // A left-out argument is read as `""`, and `dnsResolve` answers `null`.
     #[test]
-    fn an_argument_the_script_leaves_out_is_read_as_the_empty_string() {
+    fn an_argument_the_script_leaves_out_is_read_as_undefined() {
         let source = "function FindProxyForURL(url, host) {
-                 return 'PROXY ' + [
-                     isPlainHostName(),
-                     dnsDomainIs(host),
-                     localHostOrDomainIs(host),
-                     shExpMatch(url),
-                     isInNet(host, '10.0.0.0'),
-                     dnsResolve(),
-                     dnsDomainLevels(),
-                     weekdayRange(),
-                     dateRange(),
-                     timeRange()
-                 ].map(String).join('-') + ':1';
+                 function answer(call) {
+                     try { return String(call()); }
+                     catch (e) { return e instanceof TypeError ? 'T' : 'E'; }
+                 }
+                 function row(u) {
+                     return [
+                         answer(function () { return u.length ? isPlainHostName(u[0]) : isPlainHostName(); }),
+                         answer(function () { return u.length ? dnsDomainIs(host, u[0]) : dnsDomainIs(host); }),
+                         answer(function () { return u.length ? localHostOrDomainIs(host, u[0]) : localHostOrDomainIs(host); }),
+                         answer(function () { return u.length ? shExpMatch('undefined', u[0]) : shExpMatch('undefined'); }),
+                         answer(function () { return u.length ? isInNet(u[0], '0.0.0.0', '0.0.0.0') : isInNet(); }),
+                         answer(function () { return u.length ? dnsResolve(u[0]) : dnsResolve(); }),
+                         answer(function () { return u.length ? dnsDomainLevels(u[0]) : dnsDomainLevels(); }),
+                         answer(function () { return u.length ? convert_addr(u[0]) : convert_addr(); })
+                     ].join('-');
+                 }
+                 var left_out = row([]);
+                 if (left_out !== row([undefined])) return 'PROXY mismatch:1';
+                 return 'PROXY ' + left_out + ':1';
              }";
         let result = steps(source, "http://example.com/", PacPolicy::new()).unwrap();
         assert_eq!(
             result[0].endpoint().unwrap().authority(),
-            "true-true-false-false-false-null-0-false-false-false:1"
+            "t-t-false-true-false-null-t-t:1"
         );
     }
 
-    // Past `MAX_RANGE_ARGS` no argument is converted: `n` counts the `toString` calls.
     #[test]
     fn a_range_call_too_long_to_answer_converts_none_of_its_arguments() {
         let source = "function FindProxyForURL(url, host) {
@@ -505,7 +695,6 @@ mod tests {
         );
     }
 
-    // Each row moves if that call's arguments are exchanged.
     #[test]
     fn each_host_function_receives_its_arguments_in_the_documented_order() {
         let source = "function FindProxyForURL(url, host) {
@@ -533,7 +722,6 @@ mod tests {
                  }
                  return 'DIRECT';
              }";
-        // 2024-02-29T13:45:07Z, a Thursday.
         let policy = PacPolicy::new()
             .with_my_ip_address("192.0.2.7".parse().unwrap())
             .with_now(UNIX_EPOCH + Duration::from_secs(1_709_214_307));
@@ -541,8 +729,6 @@ mod tests {
         assert_eq!(result[0].endpoint().unwrap().authority(), "192.0.2.7:1");
     }
 
-    // The interrupt, not the wall clock of a caller that stopped waiting: `run` is on this
-    // thread, so returning at all means the script was stopped.
     #[test]
     fn an_endless_loop_is_interrupted_at_the_deadline() {
         let started = Instant::now();
@@ -555,7 +741,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    // A loop split across calls, which no per-frame iteration cap would ever stop.
     #[test]
     fn a_loop_split_across_calls_is_interrupted_too() {
         let started = Instant::now();
@@ -569,8 +754,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    // Catastrophic backtracking runs inside one `test` call; the matcher polls the same
-    // interrupt handler. 40 characters is far past what finishes in the lifetime of a test.
     #[test]
     fn a_backtracking_regular_expression_is_interrupted() {
         let started = Instant::now();
@@ -585,8 +768,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    // Nesting that overflows a recursive-descent parser without a depth check is an
-    // exception here: the parser checks the native stack as it goes.
     #[test]
     fn deep_nesting_is_an_error_not_an_abort() {
         let source = format!(
@@ -610,9 +791,6 @@ mod tests {
         assert!(matches!(error, Error::PacEvaluation { .. }), "{error:?}");
     }
 
-    // One 128 MiB buffer: a script that finishes without `MEMORY_LIMIT` and fails with it.
-    // Doubling a string is no test of the limit, since QuickJS's own string-length cap stops
-    // that first. No timeout, so the limit is the only thing that can end it.
     #[test]
     fn the_heap_is_bounded() {
         let error = steps(
@@ -656,18 +834,18 @@ mod tests {
             PacPolicy::new(),
         )
         .unwrap_err();
-        let display = error.to_string();
-        assert!(!display.contains("defines no FindProxyForURL"), "{display}");
-        assert!(display.contains("tripwire"), "{display}");
+        assert!(!is_missing_entry_point(&error), "{error}");
+        assert!(error.to_string().contains("tripwire"), "{error}");
+    }
+
+    fn is_missing_entry_point(error: &Error) -> bool {
+        matches!(error, Error::PacEvaluation { reason } if reason == super::NO_ENTRY_POINT)
     }
 
     #[test]
     fn a_script_without_the_entry_point_is_an_error() {
         let error = steps("var x = 1;", "http://a/", PacPolicy::new()).unwrap_err();
-        assert!(
-            error.to_string().contains("defines no FindProxyForURL"),
-            "{error}"
-        );
+        assert!(is_missing_entry_point(&error), "{error}");
     }
 
     #[test]
@@ -676,7 +854,7 @@ mod tests {
             let source =
                 format!("{declaration} FindProxyForURL = function () {{ return 'DIRECT'; }};");
             let error = steps(&source, "http://a/", PacPolicy::new()).unwrap_err();
-            assert!(error.to_string().contains("global object"), "{error}");
+            assert!(is_missing_entry_point(&error), "{error}");
         }
         assert!(
             steps(
@@ -701,23 +879,24 @@ mod tests {
 
     #[test]
     fn the_runtime_offers_no_way_out() {
-        for escape in [
-            "fetch('http://evil/')",
-            "require('fs')",
+        for name in [
+            "fetch",
+            "require",
             "XMLHttpRequest",
-            "process.exit(1)",
-            "std.loadFile('/etc/passwd')",
-            "os.exec(['sh'])",
-            "WebAssembly.compile",
+            "process",
+            "std",
+            "os",
+            "WebAssembly",
         ] {
-            let source =
-                format!("function FindProxyForURL(url, host) {{ {escape}; return 'DIRECT'; }}");
-            let error = steps(&source, "http://a/", PacPolicy::new()).unwrap_err();
-            // Failing for being absent, not for some other reason with the name present.
-            assert!(
-                matches!(error, Error::PacEvaluation { .. })
-                    && error.to_string().contains("is not defined"),
-                "{escape} gave {error:?}"
+            let source = format!(
+                "function FindProxyForURL(url, host) {{
+                     return typeof {name} === 'undefined' ? 'DIRECT' : 'PROXY reachable:1';
+                 }}"
+            );
+            assert_eq!(
+                steps(&source, "http://a/", PacPolicy::new()).unwrap(),
+                [ProxyStep::Direct],
+                "{name}"
             );
         }
     }

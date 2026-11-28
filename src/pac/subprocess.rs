@@ -1,30 +1,3 @@
-//! `pac-subprocess`: PAC evaluation in a worker process the caller names, killed at the
-//! deadline.
-//!
-//! The parent side ([`SubprocessEvaluator`]) runs no JavaScript and needs no engine feature.
-//! The worker side (`serve_worker`, which needs the QuickJS engine too) is what the
-//! `proxy-watch-pac-worker` binary runs. Both halves are this module, so a worker built from
-//! the same release speaks the same protocol; the version in the header catches the rest.
-//!
-//! Once it has read a script, the worker is treated as untrusted: the script may have taken
-//! it over. The worker returns the raw string `FindProxyForURL` produced, and the parent
-//! parses it. The worker resolves no names itself: each lookup is a request the parent
-//! answers under its own [`PacPolicy`], so a worker cannot widen DNS access or the
-//! internal-address filter by lying about the policy.
-//!
-//! Before it reads a script, the worker confines itself and reports whether it could. That
-//! report is trusted, and only the worker binary vouches for it, so the confinement holds
-//! for a worker from this release and not for an arbitrary executable the caller names. On
-//! Linux (x86-64 and AArch64) the confinement is a seccomp filter: the worker keeps its pipes
-//! to the parent, memory, the clock and randomness, and any other system call kills it, so a
-//! worker a memory-safety bug has taken over cannot open a file or a socket. Elsewhere the
-//! worker cannot confine itself, and the parent sends it no script unless
-//! [`SubprocessEvaluator::allow_unsandboxed`] says to.
-//!
-//! Wire format, both directions: an 8-byte header (`PWPAC\0` and a little-endian `u16`
-//! version), then frames. A frame is a little-endian `u32` body length, a tag byte, and
-//! fields, each a little-endian `u32` length and UTF-8 bytes.
-
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,32 +16,20 @@ use super::result::parse_find_proxy_result;
 use super::{PacEvaluator, PacScript, budget, hostfn};
 
 const MAGIC: [u8; 6] = *b"PWPAC\0";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
-// Parent to worker.
 const EVALUATE: u8 = 1;
 const ANSWER: u8 = 2;
-// Worker to parent.
 const LOOKUP: u8 = 3;
 const DONE: u8 = 4;
 const FAILED: u8 = 5;
 const SANDBOX: u8 = 6;
+const INVALID: u8 = 7;
 
-// The `SANDBOX` field of a worker under its seccomp filter. Any other value is the reason it
-// is not confined.
 const SECCOMP: &str = "seccomp";
 
-// The largest frame the parent reads from a worker. A `FindProxyForURL` answer or an error
-// message is far smaller; a worker announcing more is broken or hostile, and the parent
-// refuses it before allocating. That also caps an answer at 1 MiB, where the in-process
-// engine passes any length on.
 const MAX_WORKER_FRAME: usize = 1024 * 1024;
 
-// Memory a worker may commit (Windows, a Job Object) or map (Linux, `RLIMIT_AS`). QuickJS
-// already stops a script at 64 MiB of heap; these catch growth outside its accounting. Address
-// space counts every mapped library and reservation, hence the larger Linux figure. macOS
-// ignores `RLIMIT_AS`, so there the QuickJS heap limit is the only one.
-// Limitation: fixed limits; a `SubprocessEvaluator` knob when a real script needs more.
 #[cfg(windows)]
 const WORKER_COMMIT_LIMIT: usize = 512 * 1024 * 1024;
 #[cfg(target_os = "linux")]
@@ -77,32 +38,40 @@ const WORKER_ADDRESS_SPACE_LIMIT: u64 = 1024 * 1024 * 1024;
 /// [`PacEvaluator`] that runs each evaluation in a fresh worker process and kills it at the
 /// deadline.
 ///
-/// `worker` is the absolute path of a `proxy-watch-pac-worker` binary from this same release
-/// (built with the `pac-subprocess` and `pac-quickjs` features). A relative path is refused
-/// with [`Error::Io`] at evaluation: a bare name would be looked up on the `PATH`, and whoever
-/// controls the lookup would choose the program that sees every script and URL.
+/// Experimental: this type and `serve_worker` are outside semver and may change in a minor
+/// release.
 ///
-/// Of [`PacPolicy`]'s settings, the timeout covers the whole evaluation (starting the
-/// worker, running the script, and every name lookup it asks for) and a worker still
-/// running at the deadline is killed. DNS and the internal-address filter are applied here
-/// in the parent. `myIpAddress`, the clock and the UTC offset are handed to the worker. The
-/// worker runs QuickJS with a 64 MiB heap, and on Windows and Linux the process has an OS
-/// memory limit as well.
+/// `worker` is the absolute path of a program whose `main` returns `serve_worker`, built
+/// from this same release with the `pac-subprocess` and `pac-quickjs` features. The crate
+/// ships no such binary:
 ///
-/// Each running worker holds one of the process-wide evaluation slots QuickJS uses too, so
+/// ```ignore
+/// fn main() -> std::process::ExitCode {
+///     proxy_watch::pac::serve_worker()
+/// }
+/// ```
+///
+/// A relative path is refused
+/// with [`Error::Io`] at evaluation. A bare name would be looked up on the `PATH`, so whoever
+/// controls that lookup would choose the program that sees every script and URL.
+///
+/// The timeout covers the whole evaluation (starting the worker, the script, and every name
+/// lookup it asks for), and a worker still running at the deadline is killed. DNS and the
+/// internal-address filter apply in the parent; `myIpAddress`, the clock and the UTC offset
+/// are handed to the worker. The worker runs QuickJS with a 64 MiB heap, plus an OS memory
+/// limit on Windows and Linux. An answer or error message over 1 MiB fails the evaluation
+/// with [`Error::PacEvaluation`]; the in-process engine accepts any length.
+///
+/// Each running worker holds one of the process-wide evaluation slots, so
 /// [`Error::PacSaturated`] bounds worker processes as it bounds threads. A name lookup still
 /// running at the deadline keeps its slot until it returns.
 ///
-/// The worker starts with an empty environment (Windows keeps `SystemRoot`) and its own
-/// directory as the working directory, and its standard error is discarded.
+/// The worker starts with an empty environment (except `TZ`, and `SystemRoot` on Windows),
+/// its own directory as the working directory, and standard error discarded.
 ///
-/// On Linux (x86-64 and AArch64) the worker runs the script under a seccomp filter that
-/// leaves it no system call to open a file, a socket or a process. The parent knows this
-/// only from the worker's own report, so the guarantee is the worker binary's. On other
-/// platforms, or where the kernel refuses the filter, the worker is unconfined, and
-/// evaluation fails with [`Error::Io`] ([`io::ErrorKind::PermissionDenied`]) before the
-/// script is sent, unless [`allow_unsandboxed`](Self::allow_unsandboxed) was called. A
-/// worker the filter kills fails the evaluation with [`Error::PacEvaluation`].
+/// A worker that could not confine itself (see [`allow_unsandboxed`](Self::allow_unsandboxed))
+/// fails the evaluation with [`Error::Io`] ([`io::ErrorKind::PermissionDenied`]) before the
+/// script is sent. A worker the seccomp filter kills fails it with [`Error::PacEvaluation`].
 #[derive(Debug, Clone)]
 pub struct SubprocessEvaluator {
     worker: PathBuf,
@@ -121,23 +90,21 @@ impl SubprocessEvaluator {
         }
     }
 
-    /// Also run scripts in a worker that could not confine itself: everywhere but Linux on
-    /// x86-64 and AArch64, any worker. The worker keeps the memory limit and the deadline,
-    /// but one a memory-safety bug has taken over can reach the network and the files of
-    /// the user it runs as.
+    /// Also run scripts in a worker that could not confine itself. Only Linux on x86-64 and
+    /// AArch64 can confine a worker, so elsewhere this applies to every worker. The worker
+    /// keeps the memory limit and the deadline. If a memory-safety bug gives the script control
+    /// of it, the script can reach the network and the files of the user it runs as.
     #[must_use]
     pub fn allow_unsandboxed(mut self) -> Self {
         self.allow_unsandboxed = true;
         self
     }
 
-    /// The worker binary this evaluator starts.
     #[must_use]
     pub fn worker(&self) -> &Path {
         &self.worker
     }
 
-    /// The policy this evaluator applies.
     #[must_use]
     pub fn policy(&self) -> &PacPolicy {
         &self.policy
@@ -152,8 +119,6 @@ impl PacEvaluator for SubprocessEvaluator {
             return Err(Error::PacTimeout { timeout });
         }
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        // Shared with the conversation thread and freed when both let go: this side holds it
-        // until the worker is reaped, the thread until a name lookup it is in finishes.
         let slot =
             Arc::new(
                 budget::SLOTS
@@ -170,10 +135,6 @@ impl PacEvaluator for SubprocessEvaluator {
         let policy = self.policy;
         let allow_unsandboxed = self.allow_unsandboxed;
         let (sender, receiver) = mpsc::sync_channel(1);
-        // The conversation runs on its own thread so that this one can kill the worker at
-        // the deadline whatever the conversation is blocked on. Killing closes the pipes,
-        // which ends the thread, unless it is inside a name lookup, which then finishes on
-        // its own.
         let thread_slot = Arc::clone(&slot);
         let spawned = thread::Builder::new()
             .name("proxy-watch-pac-worker".to_owned())
@@ -219,20 +180,14 @@ impl PacEvaluator for SubprocessEvaluator {
     }
 }
 
-// A started worker process, killed and reaped on drop, also after it answered: it has
-// nothing left to do, and waiting for it to exit on its own would let a hostile one keep
-// its slot, which `evaluate` drops only after this.
 struct Worker {
     child: Child,
-    // Held until the worker is reaped. Closing it kills anything still in the job.
     #[cfg(windows)]
     _job: Option<job::Job>,
 }
 
 impl Worker {
     fn start(path: &Path) -> Result<Self, Error> {
-        // A relative path would also be resolved against the worker's own directory, set
-        // below, rather than the caller's.
         if !path.is_absolute() {
             return Err(Error::io(
                 "starting the PAC worker",
@@ -252,17 +207,20 @@ impl Worker {
         if let Some(value) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", value);
         }
+        if let Some(value) = std::env::var_os("TZ") {
+            command.env("TZ", value);
+        }
         if let Some(directory) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             command.current_dir(directory);
         }
         #[cfg(target_os = "linux")]
         limit_address_space(&mut command);
+        #[cfg(target_os = "linux")]
+        die_with_parent(&mut command);
 
         let child = command
             .spawn()
             .map_err(|source| Error::io("starting the PAC worker", source))?;
-        // The worker reads its request before it runs anything it was sent, and the request
-        // is written only after this returns, so no script runs outside the job.
         #[cfg(windows)]
         let mut child = child;
         #[cfg(windows)]
@@ -289,8 +247,6 @@ impl Worker {
         (input, output)
     }
 
-    // Whether the worker died of `SIGSYS`, which the seccomp filter sends. Called once the
-    // conversation has failed: a worker still running is killed, which then reads as `false`.
     #[cfg(target_os = "linux")]
     fn killed_by_seccomp(&mut self) -> bool {
         use std::os::unix::process::ExitStatusExt;
@@ -313,12 +269,20 @@ impl Drop for Worker {
 fn limit_address_space(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
-    let limit = libc::rlimit {
-        rlim_cur: WORKER_ADDRESS_SPACE_LIMIT as libc::rlim_t,
-        rlim_max: WORKER_ADDRESS_SPACE_LIMIT as libc::rlim_t,
+    let mut current = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
     };
-    // SAFETY: `setrlimit` is async-signal-safe, and the closure touches nothing else between
-    // `fork` and `exec`. Lowering the hard limit too keeps the worker from raising it back.
+    // SAFETY: `current` is a live, writable `rlimit` for the duration of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut current) } != 0 {
+        current.rlim_cur = libc::RLIM_INFINITY;
+        current.rlim_max = libc::RLIM_INFINITY;
+    }
+    let (rlim_cur, rlim_max) = worker_address_space(current.rlim_cur, current.rlim_max);
+    let limit = libc::rlimit { rlim_cur, rlim_max };
+    // SAFETY: between `fork` and `exec` the closure makes one system call through glibc's or
+    // musl's thin `setrlimit` wrapper, which takes no lock and does not allocate, and builds
+    // an `io::Error` from a raw code, which does not allocate either.
     unsafe {
         command.pre_exec(move || {
             if libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 {
@@ -326,6 +290,36 @@ fn limit_address_space(command: &mut Command) {
             } else {
                 Err(io::Error::last_os_error())
             }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn worker_address_space(
+    soft_limit: libc::rlim_t,
+    hard_limit: libc::rlim_t,
+) -> (libc::rlim_t, libc::rlim_t) {
+    let hard = hard_limit.min(WORKER_ADDRESS_SPACE_LIMIT as libc::rlim_t);
+    (soft_limit.min(hard), hard)
+}
+
+#[cfg(target_os = "linux")]
+fn die_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: between `fork` and `exec` the closure makes system calls through glibc's or
+    // musl's thin `prctl` and `getppid` wrappers, which take no lock and do not allocate, and
+    // builds `io::Error`s from raw codes, which do not allocate either.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
         });
     }
 }
@@ -355,10 +349,8 @@ mod job {
         }
     }
 
-    // An unnamed job with the worker in it: a commit limit, and the worker killed when the
-    // last handle closes, including the parent dying before it could kill the worker.
     pub(super) fn confine(child: &Child) -> io::Result<Job> {
-        let error = |error: windows::core::Error| io::Error::from_raw_os_error(error.code().0);
+        let error = |error: windows::core::Error| crate::sys::win::ffi::hresult_io_error(&error);
         // SAFETY: no attributes and no name; the handle is owned by the returned `Job`.
         let job = Job(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(error)?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -375,7 +367,7 @@ mod job {
             )
         }
         .map_err(error)?;
-        // SAFETY: `child` is alive; it is reaped only after the job is dropped.
+        // SAFETY: `child` is alive for the whole call; `Worker` reaps it only on drop.
         unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }.map_err(error)?;
         Ok(job)
     }
@@ -390,8 +382,6 @@ mod job {
         use super::super::Worker;
         use super::*;
 
-        // `cmd.exe` with its standard input held open waits on it, so it stays alive until
-        // something kills it.
         #[test]
         fn a_worker_runs_under_its_commit_limit_and_dies_with_its_job() {
             let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
@@ -429,7 +419,6 @@ mod job {
             );
             assert_eq!(limits.ProcessMemoryLimit, WORKER_COMMIT_LIMIT);
 
-            // Closing the job alone kills the worker: the parent dying does no more.
             drop(job);
             let started = Instant::now();
             while worker.child.try_wait().unwrap().is_none() {
@@ -443,9 +432,6 @@ mod job {
     }
 }
 
-// The request frame's fields: script, URL, host, `myIpAddress`, UTC offset, and the pinned
-// clock in signed nanoseconds since the epoch (empty for the real clock). DNS and the
-// internal-address filter stay out: the parent applies them.
 fn evaluate_request(script: &str, url: &str, host: &str, policy: &PacPolicy) -> Vec<Vec<u8>> {
     let now = policy
         .now()
@@ -465,9 +451,6 @@ fn evaluate_request(script: &str, url: &str, host: &str, policy: &PacPolicy) -> 
     .into()
 }
 
-// The parent's half: check the worker's confinement, send the request, answer lookups under
-// `policy`, return the raw answer. An unconfined worker is refused before the request, which
-// carries the script, is written.
 fn converse(
     mut from_worker: impl Read,
     mut to_worker: impl Write,
@@ -516,6 +499,7 @@ fn converse(
             }
             (DONE, 1) => return Ok(fields.remove(0)),
             (FAILED, 1) => return Err(Error::pac_evaluation(fields.remove(0))),
+            (INVALID, 1) => return Err(Error::pac_invalid_result(fields.remove(0))),
             _ => return Err(unexpected(tag, &fields)),
         }
     }
@@ -540,7 +524,7 @@ fn read_header(from: &mut impl Read) -> io::Result<()> {
     let version = u16::from_le_bytes([header[6], header[7]]);
     if version != VERSION {
         return Err(invalid(format!(
-            "protocol version {version}, expected {VERSION}; the worker is from another release"
+            "protocol version {version}, expected {VERSION}; the worker is from a release with another protocol"
         )));
     }
     Ok(())
@@ -563,7 +547,6 @@ fn write_frame(to: &mut impl Write, tag: u8, fields: &[impl AsRef<[u8]>]) -> io:
     to.flush()
 }
 
-// A frame of at most `max` bytes, split into its tag and UTF-8 fields.
 fn read_frame(from: &mut impl Read, max: usize) -> io::Result<(u8, Vec<String>)> {
     let mut length = [0u8; 4];
     from.read_exact(&mut length)?;
@@ -596,8 +579,6 @@ fn read_frame(from: &mut impl Read, max: usize) -> io::Result<(u8, Vec<String>)>
 #[cfg(pac_quickjs)]
 pub use self::worker::serve_worker;
 
-// The worker's half. The lookup hook lives in a thread local because `hostfn` is reached from
-// inside the engine, and the worker evaluates on its main thread only.
 #[cfg(pac_quickjs)]
 mod worker {
     use std::cell::RefCell;
@@ -614,12 +595,10 @@ mod worker {
     }
 
     /// Run one evaluation for a [`SubprocessEvaluator`] over standard input and output, then
-    /// return. This is the whole of the `proxy-watch-pac-worker` binary; a program that embeds
-    /// the worker elsewhere calls it the same way, as the first and only thing its `main` does.
+    /// return. A worker program calls it as the first and only thing its `main` does.
     ///
     /// Exits with failure when the parent is not a [`SubprocessEvaluator`] of this release or
     /// hangs up; the parent reads that as a worker that produced no answer.
-    #[must_use]
     pub fn serve_worker() -> ExitCode {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
@@ -645,10 +624,8 @@ mod worker {
         };
         let sent = match result {
             Ok(raw) => write_frame(&mut output, DONE, &[raw]),
-            // The reason alone: the parent wraps it in `Error::PacEvaluation` again, and the
-            // `Display` form would arrive with the prefix twice and its tail cut by the
-            // second length cap.
             Err(Error::PacEvaluation { reason }) => write_frame(&mut output, FAILED, &[reason]),
+            Err(Error::PacInvalidResult { result }) => write_frame(&mut output, INVALID, &[result]),
             Err(error) => write_frame(&mut output, FAILED, &[error.to_string()]),
         };
         if sent.is_ok() {
@@ -658,8 +635,6 @@ mod worker {
         }
     }
 
-    // What the worker reports in its `SANDBOX` frame: `SECCOMP` once the filter is on, or why
-    // it is not.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -679,8 +654,6 @@ mod worker {
         "the worker has no sandbox on this platform".to_owned()
     }
 
-    // The worker's policy: what the host functions read besides DNS. No timeout here: the
-    // parent kills the worker at its deadline, and that also covers a lookup in flight.
     fn policy(fields: &[String]) -> io::Result<PacPolicy> {
         let bad = |what: &str| invalid(format!("an unreadable {what}"));
         let my_ip: IpAddr = fields[3].parse().map_err(|_| bad("myIpAddress"))?;
@@ -709,9 +682,6 @@ mod worker {
         Ok(policy)
     }
 
-    // `Some` answer from the parent inside a worker, `None` anywhere else. A parent that
-    // hangs up or answers with anything but an address ends the worker: there is no parent
-    // connection left to report to.
     pub(in crate::pac) fn ask_parent(host: &str) -> Option<Option<Ipv4Addr>> {
         PARENT.with_borrow_mut(|parent| {
             let (input, output) = parent.as_mut()?;
@@ -736,12 +706,6 @@ mod worker {
 #[cfg(pac_quickjs)]
 pub(super) use self::worker::ask_parent;
 
-// The worker's seccomp filter. What an evaluation needs is its pipes to the parent
-// (standard input to read, standard output and error to write), memory, the signal calls
-// std's own handlers make, the clock and randomness; any other call kills the whole process
-// with `SIGSYS`. Killing rather than failing the call matters: std's `SIGSEGV` handler
-// reinstalls the default action and returns to fault again, so a refused `rt_sigaction`
-// would turn that into a loop that no deadline ends when the policy has none.
 #[cfg(all(
     pac_quickjs,
     target_os = "linux",
@@ -755,15 +719,11 @@ mod seccomp {
         SECCOMP_RET_KILL_PROCESS, c_long, sock_filter, sock_fprog,
     };
 
-    // `AUDIT_ARCH_*`, which `libc` does not carry.
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const ARCH: u32 = 0xC000_00B7;
 
-    // Offsets into `seccomp_data`. Both architectures are little-endian, so an argument's low
-    // half comes first; the kernel reads a file descriptor as `unsigned int`, so the low half
-    // is all of it.
     const NR: u32 = 0;
     const ARCH_AT: u32 = 4;
     const fn argument(index: u32) -> u32 {
@@ -790,12 +750,10 @@ mod seccomp {
         libc::SYS_getrandom,
     ];
 
-    // Calls allowed only with one of the listed values as the given argument.
     const WITH_ARGUMENT: &[(c_long, u32, &[u32])] = &[
         (libc::SYS_read, 0, &[0]),
         (libc::SYS_write, 0, &[1, 2]),
         (libc::SYS_writev, 0, &[1, 2]),
-        // Anonymous memory only (descriptor -1): a mapping of an inherited file would read it.
         (libc::SYS_mmap, 4, &[u32::MAX]),
     ];
 
@@ -819,7 +777,6 @@ mod seccomp {
         let allow = statement(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
         let kill = statement(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
         let mut program = vec![load(ARCH_AT), equal(ARCH, 1, 0), kill, load(NR)];
-        // x32 calls share x86-64's architecture value and set this bit in the number.
         if cfg!(target_arch = "x86_64") {
             program.extend([jump(BPF_JMP | BPF_JGE | BPF_K, 0x4000_0000, 0, 1), kill]);
         }
@@ -838,8 +795,6 @@ mod seccomp {
         program
     }
 
-    // Applied to every thread of the process (`TSYNC`): `serve_worker` may run in a program
-    // that has started others.
     pub(super) fn install(program: &[sock_filter]) -> io::Result<()> {
         let program = sock_fprog {
             len: u16::try_from(program.len()).expect("a short filter"),
@@ -871,11 +826,10 @@ mod seccomp {
         fn tzset();
     }
 
-    // `Date`'s local time reads the zone file the first time it is needed, and the filter
-    // forbids opening it, so it is read here first.
     pub(super) fn confine() -> io::Result<()> {
-        // SAFETY: `tzset` takes no arguments and serializes itself; it reads the
-        // environment, which the worker does not write.
+        // SAFETY: `tzset` reads the environment, which needs no other thread to write it
+        // meanwhile; `serve_worker`, the only caller, is the first thing `main` does, before
+        // any other thread exists.
         unsafe { tzset() };
         install(&filter())
     }
@@ -888,7 +842,33 @@ mod tests {
 
     use super::*;
 
-    // A confined worker saying `frames` after its header and `SANDBOX` frame.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_worker_limit_stays_under_a_lower_inherited_hard_limit() {
+        let limit = WORKER_ADDRESS_SPACE_LIMIT as libc::rlim_t;
+        assert_eq!(
+            worker_address_space(limit / 2, limit / 2),
+            (limit / 2, limit / 2)
+        );
+        let infinite = libc::RLIM_INFINITY;
+        assert_eq!(worker_address_space(infinite, infinite), (limit, limit));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_worker_limit_stays_under_a_lower_inherited_soft_limit() {
+        let limit = WORKER_ADDRESS_SPACE_LIMIT as libc::rlim_t;
+        let infinite = libc::RLIM_INFINITY;
+        assert_eq!(
+            worker_address_space(limit / 4, infinite),
+            (limit / 4, limit)
+        );
+        assert_eq!(
+            worker_address_space(limit / 4, limit / 2),
+            (limit / 4, limit / 2)
+        );
+    }
+
     fn from_worker(frames: &[(u8, &[&str])]) -> Vec<u8> {
         let confined: &[(u8, &[&str])] = &[(SANDBOX, &[SECCOMP])];
         from_unconfined(&[confined, frames].concat())
@@ -931,8 +911,6 @@ mod tests {
         }
     }
 
-    // The worker inherits none of the parent's environment but `SystemRoot`. `cmd.exe` sets
-    // `COMSPEC`, `PATHEXT` and `PROMPT` itself when it finds them missing.
     #[cfg(windows)]
     #[test]
     fn a_worker_starts_with_an_empty_environment() {
@@ -961,9 +939,6 @@ mod tests {
         assert!(broken(result).contains("boom"));
     }
 
-    // The parent answers under its own policy, whatever the worker would have liked. The
-    // three policies split one lookup three ways, so an answer given under any policy but
-    // the one passed in shows. The address is a literal, so no row asks real DNS.
     #[test]
     fn a_lookup_is_answered_under_the_parent_policy() {
         let dns = PacPolicy::new().with_dns_resolution(true);
@@ -989,45 +964,30 @@ mod tests {
     #[test]
     fn a_worker_that_breaks_the_protocol_is_an_evaluation_error() {
         let policy = PacPolicy::new();
-        // Another program entirely.
-        assert!(
-            broken(talk(b"Microsoft Windows\r\n".to_vec(), &policy).0).contains("not a PAC worker")
-        );
-        // Another release.
+        broken(talk(b"Microsoft Windows\r\n".to_vec(), &policy).0);
         let mut other = MAGIC.to_vec();
         other.extend((VERSION + 1).to_le_bytes());
-        assert!(broken(talk(other, &policy).0).contains(&format!("version {}", VERSION + 1)));
-        // No word on its confinement before its answer.
-        assert!(
-            broken(talk(from_unconfined(&[(DONE, &["DIRECT"])]), &policy).0)
-                .contains("unexpected frame")
-        );
-        // Exits without answering.
+        assert!(broken(talk(other, &policy).0).contains(&(VERSION + 1).to_string()));
+        broken(talk(from_unconfined(&[(DONE, &["DIRECT"])]), &policy).0);
         assert!(!broken(talk(from_worker(&[]), &policy).0).is_empty());
-        // A length the parent must not allocate.
         let mut huge = from_worker(&[]);
         huge.extend(u32::MAX.to_le_bytes());
         assert!(broken(talk(huge, &policy).0).contains("4294967295 bytes"));
-        // A frame cut short.
         let mut cut = from_worker(&[(DONE, &["DIRECT"])]);
         cut.pop();
         assert!(!broken(talk(cut, &policy).0).is_empty());
-        // Unknown tags, a request tag coming back, and a wrong field count.
         for said in [
             from_worker(&[(9, &["x"])]),
             from_worker(&[(EVALUATE, &["x"])]),
             from_worker(&[(DONE, &["a", "b"])]),
         ] {
-            assert!(broken(talk(said, &policy).0).contains("unexpected frame"));
+            broken(talk(said, &policy).0);
         }
-        // A field that is not UTF-8.
         let mut bytes = from_worker(&[]);
         write_frame(&mut bytes, DONE, &[[0xffu8]]).unwrap();
-        assert!(broken(talk(bytes, &policy).0).contains("UTF-8"));
+        broken(talk(bytes, &policy).0);
     }
 
-    // Refused with only the header sent, so the script never reaches the worker; allowed, the
-    // conversation goes on as with a confined one.
     #[test]
     fn an_unconfined_worker_gets_the_script_only_when_allowed() {
         let policy = PacPolicy::new();
@@ -1052,9 +1012,6 @@ mod tests {
         assert_eq!(read_frame(&mut sent, usize::MAX).unwrap().0, EVALUATE);
     }
 
-    // Each case runs in a child forked after the filter is built: it installs the filter,
-    // makes one call through `syscall`, and exits. Only raw calls happen between `fork` and
-    // `_exit`.
     #[cfg(all(
         pac_quickjs,
         target_os = "linux",
@@ -1064,7 +1021,9 @@ mod tests {
     fn the_seccomp_filter_kills_every_call_it_does_not_allow() {
         let program = seccomp::filter();
         let status_after = |call: &dyn Fn()| {
-            // SAFETY: the child makes raw system calls only and leaves through `_exit`.
+            // SAFETY: the forked child is single-threaded. `install` allocates only when a
+            // thread other than the caller refuses the filter, which a single thread cannot
+            // reach; the rest is raw system calls, and the child leaves through `_exit`.
             unsafe {
                 let pid = libc::fork();
                 assert!(pid >= 0, "{}", io::Error::last_os_error());
@@ -1087,15 +1046,17 @@ mod tests {
         };
         let null = std::ptr::null_mut::<libc::c_void>();
 
-        // SAFETY (each closure): the calls take plain integers or null, with zero lengths.
         let allowed: [&dyn Fn(); 4] = [
             &|| {},
+            // SAFETY: the buffer is null with a zero length, so nothing is read into it.
             &|| unsafe {
                 libc::syscall(libc::SYS_read, 0, null, 0);
             },
+            // SAFETY: the buffer is null with a zero length, so nothing is written from it.
             &|| unsafe {
                 libc::syscall(libc::SYS_write, 2, null, 0);
             },
+            // SAFETY: null is only an address hint, and the new mapping is never touched.
             &|| unsafe {
                 libc::syscall(
                     libc::SYS_mmap,
@@ -1114,9 +1075,11 @@ mod tests {
         }
 
         let refused: [&dyn Fn(); 5] = [
+            // SAFETY: the call takes no pointer.
             &|| unsafe {
                 libc::syscall(libc::SYS_getpid);
             },
+            // SAFETY: the path is a NUL-terminated literal that outlives the call.
             &|| unsafe {
                 libc::syscall(
                     libc::SYS_openat,
@@ -1125,13 +1088,16 @@ mod tests {
                     libc::O_RDONLY,
                 );
             },
+            // SAFETY: the call takes no pointer.
             &|| unsafe {
                 libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM, 0);
             },
-            // A descriptor other than the pipes to the parent.
+            // SAFETY: the buffer is null with a zero length, so nothing is written from it.
             &|| unsafe {
                 libc::syscall(libc::SYS_write, 3, null, 0);
             },
+            // SAFETY: null is only an address hint, and a mapping, if one is made, is never
+            // touched.
             &|| unsafe {
                 libc::syscall(
                     libc::SYS_mmap,

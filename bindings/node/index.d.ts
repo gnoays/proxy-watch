@@ -9,12 +9,23 @@ export interface ReadOptions {
    * Proxy trap throws. */
   env?: Record<string, string | undefined>;
   /** `before-system` (the default) lets any `*_proxy` or `no_proxy` outrank the OS,
-   * `after-system` uses them only where the OS has no configuration, `ignore` skips them. */
-  precedence?: 'before-system' | 'after-system' | 'ignore';
+   * `after-system` uses them only where the OS has no configuration, `ignore` skips them.
+   * `only` reads no OS settings: the configuration is `env`'s alone (`process.env` when
+   * absent), or `autoConfig`'s, `osReadable` is `false`, and the result is the same on every
+   * machine. A `*_proxy` that does not parse is in `rejected`, and its scheme throws
+   * `ERR_PROXY_ENTRY_UNUSABLE` rather than going direct. `watch()` refuses it with
+   * `ERR_INVALID_ARG_VALUE`: there is nothing to watch. */
+  precedence?: 'before-system' | 'after-system' | 'ignore' | 'only';
+  /** With `precedence: 'only'` alone, and not beside `env`: a PAC configuration, the
+   * script's URL (`http:`, `https:` or `file:`) or the script itself (up to 1 MiB), exactly
+   * one of the two. Its source is `caller`. `route()` answers it as it answers a PAC the OS
+   * holds: `pac: 'quickjs'` runs a script, `pac: 'native'` runs a URL on Windows, macOS and
+   * iOS and a script on macOS and iOS, and `pac: 'none'` hands it back. Anything else
+   * throws `ERR_INVALID_ARG_VALUE`, or `ERR_INVALID_URL` for a URL that does not parse. */
+  autoConfig?: { url: string; script?: never } | { script: string; url?: never };
 }
 
-/** Who answered a route: `'native'` the OS's PAC engine, `'quickjs'` QuickJS in this
- * process, `'none'` no PAC engine. Two engines can answer one script differently. */
+/** Two engines can answer one script differently. */
 export type Engine = 'none' | 'native' | 'quickjs';
 
 /** Where a request goes. A step is `"direct"` or a proxy URL, credentials included. A
@@ -25,14 +36,64 @@ export type Route =
   | { kind: 'pac-inline'; engine: 'none'; script: string }
   | { kind: 'wpad'; engine: 'none' };
 
+export type SourceName =
+  | 'registry'
+  | 'registry-lan'
+  | 'group-policy'
+  | 'winhttp-default'
+  | 'system-configuration-setup'
+  | 'system-configuration-state'
+  | 'cfnetwork-system-settings'
+  | 'gsettings'
+  | 'kioslaverc'
+  | 'kioslaverc-env'
+  | 'portal'
+  | 'connectivity-manager'
+  | 'env'
+  | 'caller';
+
+/** A store whose change notification a watcher could not set up or lost. */
+export type StoreName =
+  | 'registry'
+  | 'group-policy'
+  | 'winhttp-default'
+  | 'system-configuration'
+  | 'gsettings'
+  | 'kioslaverc'
+  | 'connectivity-manager';
+
+/** One value a store held that a snapshot dropped. */
+export interface Rejected {
+  kind:
+    | 'invalid-proxy-endpoint'
+    | 'invalid-bypass-pattern'
+    | 'unknown-proxy-scheme'
+    | 'unsupported-mapping';
+  /** What the value was read as. */
+  source:
+    | 'proxy-server'
+    | 'bypass-list'
+    | 'environment-variable'
+    | 'kioslaverc'
+    | 'gsettings'
+    | 'system-configuration'
+    | 'proxy-info'
+    | 'internet-settings';
+  /** The variable or key, such as `https_proxy`; `null` for `proxy-server` and
+   * `bypass-list`. */
+  key: string | null;
+  value: string;
+}
+
 export interface Diagnostics {
   /** `false` where the OS has no proxy settings to read, such as a Linux server. */
   osReadable: boolean;
-  sources: string[];
-  fallbacks: string[];
-  /** Values the sources held but the snapshot dropped (settings that silently stopped
-   * applying), each as `"<kind> from <source>: <value>"`, credentials masked. */
-  rejected: string[];
+  sources: SourceName[];
+  unreadable: SourceName[];
+  /** Values the stores held but the snapshot dropped (settings that silently stopped
+   * applying): from every source, from the settings beside the one in effect,
+   * and values no setting can carry, such as a KDE `ProxyType` KDE does not know. */
+  rejected: Rejected[];
 }
 
 /** What QuickJS runs a script under; each field left out keeps its default. The defaults
@@ -64,120 +125,167 @@ export interface RouteOptions {
    * process under `policy`, for a body (the configuration's own or `script`); built for
    * x64 and arm64 Windows, Linux and macOS and for arm (ARMv7) Linux with glibc,
    * `ERR_PAC_ENGINE_UNAVAILABLE` elsewhere.
-   * `'auto'`: the OS's engine where it has one for the mode, else QuickJS, else the
-   * caller's route; chosen before anything runs, so an engine's failure is thrown, not
-   * retried on the other. A mode no chosen engine runs stays the caller's route. A URL
-   * with no host (`mailto:`, `file:`, `data:`) is `['direct']` under every choice. */
+   * `'auto'`: the OS's engine where it has one for the setting in effect, else QuickJS, else
+   * the caller's route; chosen before anything runs, so an engine's failure is thrown, not
+   * retried on the other. A PAC setting no chosen engine runs stays the caller's route. A
+   * URL with no host (`mailto:`, `file:`, `data:`) is `['direct']` under every choice. */
   pac?: 'none' | 'native' | 'quickjs' | 'auto';
   /** A PAC body the caller fetched (for a PAC URL, or after its own WPAD discovery) run in
-   * place of the configuration's. Up to 1 MiB. A `script` no engine here can run throws
-   * `ERR_PAC_ENGINE_UNAVAILABLE`: `'native'` never hands one to QuickJS. */
+   * place of the configuration's. Up to 1 MiB. Under a configuration that is not PAC or
+   * WPAD it is not run, and the configuration answers; a script of the program's own goes
+   * in `autoConfig` instead. A `script` that no engine here can run throws
+   * `ERR_PAC_ENGINE_UNAVAILABLE`. `'native'` does not hand it to QuickJS. With `pac: 'none'`
+   * it throws `ERR_INVALID_ARG_VALUE` whatever the configuration. */
   script?: string;
   /** Let the OS discover a script by WPAD (Windows, macOS, iOS). Off by default; with
    * `'none'` or `'quickjs'` it throws `ERR_INVALID_ARG_VALUE`. Discovery answers whatever
    * the network offers, and WinHTTP remembers a miss for the life of the process, answering
    * direct until it restarts. */
   wpad?: boolean;
-  /** What QuickJS runs a script under. */
   policy?: PacPolicy;
+  /** Destinations sent direct whatever the configuration says, checked before it, so a
+   * bypassed destination runs no PAC script: `no_proxy`'s grammar and matching
+   * (`.corp.example`, `10.0.0.0/8`, `host:port`, `*`), with no implicit set, so `localhost`
+   * goes direct only when listed. It adds exclusions; it cannot send through a proxy what
+   * the configuration sends direct. An entry that does not parse throws
+   * `ERR_INVALID_ARG_VALUE`. */
+  bypass?: string;
 }
 
 export declare class Snapshot {
   private constructor();
   /** Throws with an `ERR_*` `code` (`ERR_INVALID_URL`, for one, or `ERR_PROXY_ENTRY_UNUSABLE`
-   * when the entry for the URL's scheme was dropped: the request goes nowhere rather than
-   * direct). Blocks while an engine downloads or runs a script; `routeAsync()` does not. */
+   * when the entry for the URL's scheme was dropped, or when the PAC setting in force is
+   * `unusable`: the request goes nowhere rather than direct). Blocks while an engine downloads or runs a script; `routeAsync()` does not. */
   route(url: string, options?: RouteOptions): Route;
   /** `route()` on a libuv worker thread. Bad options throw before any promise exists; the
-   * promise rejects with `route()`'s other codes. QuickJS's `Date` can read `TZ` there, so
-   * the glibc caveat on `read()` applies to a script that reads local time. */
+   * promise rejects with `route()`'s other codes. QuickJS's `Date` takes local time from the
+   * C library there. glibc reads `TZ` as this module loads and not on that thread; another C
+   * library can read it there, so the caveat on `read()` applies to a script that reads
+   * local time. A script runs until it returns or `policy.timeoutMs` ends it: a worker
+   * thread's `terminate()` waits that long for one still running, and `process.exit()`
+   * does not. */
   routeAsync(url: string, options?: RouteOptions): Promise<Route>;
-  /** @deprecated `routeAsync(url, { pac: 'native' })`. */
-  routeNative(url: string): Promise<Route>;
   diagnostics(): Diagnostics;
-  /** The configuration on one line, passwords masked; also what `util.inspect` shows. */
+  /** The configuration on one line; also what `util.inspect` shows. */
   toString(): string;
-  /** The whole configuration as plain data, which `JSON.stringify` also takes. A proxy's
-   * password, and one in a PAC URL, is in it as the value. */
+  /** The whole configuration as plain data, which `JSON.stringify` also takes. */
   toJSON(): SnapshotJson;
 }
 
-/** The fields each kind carries. `kind` and the other enumerations are open: a later
- * release can add a value. */
-export type ModeJson =
-  | { kind: 'direct' }
-  | { kind: 'manual'; proxies: Record<string, EntryJson>; bypass: BypassJson; rejected: string[] }
-  | { kind: 'pac'; url: string; rejected: string[] }
-  | { kind: 'pac-inline'; script: string; rejected: string[] }
-  | { kind: 'wpad' };
+/** The setting a client that tries one thing uses, as a name: its contents are in the
+ * source's `settings` under the same name (`autoDetect`, `pac`, `manual`). `pac` with
+ * `settings.pac.kind` `'unusable'` fails every request through the source. `direct` can
+ * come with a `settings.manual` that names no proxy, such as one holding only exclusions. */
+export type EffectiveJson = 'direct' | 'manual' | 'pac' | 'auto-detect';
+
+/** Every setting a source holds, in effect or not. */
+export interface SettingsJson {
+  autoDetect: boolean;
+  /** `unusable` is a script the source named that could not be read; `rejected` says why. */
+  pac:
+    | { kind: 'url'; url: string }
+    | { kind: 'inline'; script: string }
+    | { kind: 'unusable'; rejected: Rejected }
+    | null;
+  /** The static proxies, also where a script or auto-detect is in effect: a client that
+   * runs no script can take them. */
+  manual: { proxies: Record<string, EntryJson>; bypass: BypassJson } | null;
+}
+
+/** `not-read` is GNOME's stored password, which is not read; `in-keychain` is macOS's. */
+export type PasswordState = 'present' | 'absent' | 'not-read' | 'in-keychain';
 
 /** Keyed by `http`, `https`, `ftp`, `socks` or `all`. `unusable` is a proxy the source
- * named that could not be read; `rejected` says why, credentials masked. */
+ * named that could not be read; `rejected` says why. */
 export type EntryJson =
   | {
       kind: 'use';
-      /** The protocol the source named (`http`, `socks5h`, …), or `null` where it named none. */
-      scheme: string | null;
+      /** The protocol spoken to the proxy: `http` where the value names none, except in a
+       * `socks` slot. */
+      scheme: 'http' | 'https' | 'socks4' | 'socks4a' | 'socks5' | 'socks5h';
       host: string;
       port: number;
       username: string | null;
       password: string | null;
-      /** `Present`, `Absent`, `NotRead` (GNOME's stored password, which is not read) or
-       * `InKeychain` (macOS); `null` without a username. */
-      passwordState: string | null;
+      /** `null` without a username. */
+      passwordState: PasswordState | null;
     }
   | { kind: 'disabled' }
-  | { kind: 'unusable'; rejected: string };
+  | { kind: 'unusable'; rejected: Rejected };
 
 export interface BypassJson {
-  /** Each rule in the form it parses back from. */
+  /** Each rule as text. A bare name from a Windows, macOS or Android list matches that host
+   * alone; given back as `route()`'s `bypass` it also matches the host's subdomains. */
   patterns: string[];
-  /** The destinations bypassed without a rule: `Broad`, `WinInet`, `CfNetwork` or `Empty`. */
-  implicit: string;
+  implicit: 'broad' | 'wininet' | 'cfnetwork' | 'empty';
   excludeSimpleHostnames: boolean;
   reversedExceptions: boolean;
-  requireExplicitPort: boolean;
-  ipv4MappedAsIpv4: boolean;
-  stripTrailingDot: boolean;
-  rejected: string[];
+  rejected: Rejected[];
 }
 
 export interface SnapshotJson {
-  /** The mode in effect. */
-  mode: ModeJson;
-  /** Every source read, highest precedence first, with its own mode. */
-  sources: { source: string; mode: ModeJson }[];
-  fallbacks: string[];
-  rejected: string[];
+  /** The first source's `effective`; `'direct'` where there is no source. */
+  effective: EffectiveJson;
+  /** Every source read, highest precedence first, with every setting it holds, the one in
+   * effect, and the values it dropped outside its bypass list (those are in
+   * `settings.manual.bypass.rejected`). */
+  sources: {
+    source: SourceName;
+    settings: SettingsJson;
+    effective: EffectiveJson;
+    rejected: Rejected[];
+  }[];
+  unreadable: SourceName[];
+  /** Every source's drops, bypass lists included, as in `diagnostics()`. */
+  rejected: Rejected[];
   osReadable: boolean;
 }
 
 /**
  * One read of the OS settings and the environment. The environment is copied when this is
  * called; the OS read runs on a libuv worker thread. Throws before any promise exists for
- * bad options (`ERR_INVALID_ARG_VALUE`, or `ObjectExpected` for `env`) and with
- * `ERR_CGI_HTTP_PROXY` when the environment is a CGI request's (a non-empty
- * `REQUEST_METHOD`) holding `http_proxy`, which the request's `Proxy` header can set.
- * `precedence: 'ignore'` does not layer the environment, but on Linux a KDE setting that
- * names environment variables (`ProxyType=4`) still reads the process's own, and refuses
- * the same way.
+ * bad options (`ERR_INVALID_ARG_VALUE`, `ERR_INVALID_URL` for `autoConfig.url`, or
+ * `ObjectExpected` for `env`) and with `ERR_CGI_HTTP_PROXY` when the environment is a CGI
+ * request's (a non-empty `REQUEST_METHOD`) holding `http_proxy`, which the request's `Proxy`
+ * header can set. `precedence: 'ignore'` does not layer the environment, but on Linux a KDE
+ * setting that names environment variables (`ProxyType=4`) still reads the process's own:
+ * there the promise rejects with `ERR_CGI_HTTP_PROXY`.
  *
- * On Linux, GLib reads variables of its own on that worker. glibc 2.41 made `getenv` safe
- * against a concurrent `setenv`; before it, writing `process.env` while the promise is
- * pending races those reads, so use `readSync()` there.
+ * On Linux, GLib reads variables of its own on that worker. Writing `process.env` while the
+ * promise is pending races those reads on glibc before 2.41; use `readSync()` there. On a
+ * worker thread the copy of the C library's environment that every call takes races the
+ * main thread's `process.env` writes the same way.
  */
 export declare function read(options?: ReadOptions): Promise<Snapshot>;
 
 /** `read()` on the calling thread, blocking it until the OS answers. */
 export declare function readSync(options?: ReadOptions): Snapshot;
 
-export interface WatchOptions extends ReadOptions {
-  /** Also re-read on this interval. Required where the OS gives no change notification: a
-   * Flatpak or Snap sandbox, iOS, Android below API 26 or where in-memory code loading is
-   * refused, or a Linux session without a D-Bus session bus. Anything under 200, zero
-   * included, is raised to 200; leaving it out turns the timer off. A negative or
-   * non-finite value throws `ERR_INVALID_ARG_VALUE`. */
+export interface WatchOptions extends Omit<ReadOptions, 'precedence' | 'autoConfig'> {
+  /** As for `read()`; `only` is not watchable. */
+  precedence?: Exclude<ReadOptions['precedence'], 'only'>;
+  /** Also re-read on this interval. Without it, where the OS gives no change notification,
+   * a watch fails to start (iOS, Android below API 26 or where in-memory code loading is
+   * refused) or starts and keeps the first settings it reads (a Flatpak or Snap sandbox,
+   * a Linux process that cannot open the D-Bus session bus). On GNOME the
+   * interval helps that process only while its `XDG_RUNTIME_DIR` is the desktop session's:
+   * with another one, or none, dconf keeps answering with the values the process first
+   * read. Anything under 200, zero included, is raised to 200, and anything past the
+   * longest wait the OS's timer takes is that wait; leaving it out turns the timer off. A
+   * negative or non-finite value throws `ERR_INVALID_ARG_VALUE`. */
   pollIntervalMs?: number;
+}
+
+export interface Health {
+  /** Stores whose change notification could not be set up or was lost. A change there
+   * arrives only by `pollIntervalMs`. Entries are added, not removed. */
+  degraded: StoreName[];
+  /** At least one OS change notification is live. Once `false`, it stays `false`. */
+  hasLiveNotifications: boolean;
+  /** `pollIntervalMs` as given to `watch()`, before it is raised to 200; `null` without
+   * one. */
+  pollIntervalMs: number | null;
 }
 
 export declare class Watcher {
@@ -186,6 +294,8 @@ export declare class Watcher {
    * started. Throws with `code` `ERR_WATCHER_CLOSED` after `close()`, and
    * `ERR_PROXY_WATCH` once the OS watch has stopped on its own. */
   current(): Snapshot;
+  /** How changes reach this watcher. Throws as `current()` does. */
+  health(): Health;
   /** Stop watching. Safe to call more than once. Once it returns, `onChange` is not
    * called again. */
   close(): void;
@@ -203,7 +313,7 @@ export declare class Watcher {
  *
  * The watch does not keep the process alive, and it keeps running while unreferenced until
  * `close()` or until its thread's environment shuts down. Where the OS has no settings to
- * read, such as a Linux server, it answers from the environment and never calls back.
+ * read, such as a Linux server, it answers from the environment and does not call back.
  *
  * The environment is copied when this is called, and the watcher starts on a libuv worker
  * thread, as `read()` does; bad options throw before any promise exists. The glibc caveat

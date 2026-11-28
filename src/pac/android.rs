@@ -1,40 +1,33 @@
-//! `pac-android-native`: PAC through the framework's `java.net.ProxySelector` (Android only).
-//!
-//! Android evaluates PAC in a system service, and the selector the framework installs for a
-//! PAC configuration asks that service for each URL. So this resolver runs no script and
-//! downloads nothing: it asks the question `java.net` clients in the same process ask.
-
 use url::Url;
 
 use crate::config::{ProxyConfig, ProxyConfigSource};
 use crate::error::Error;
-use crate::mode::ProxyMode;
 use crate::resolve::ProxyStep;
+use crate::settings::{Effective, PacSource};
 
-/// Resolves the [`Pac`](ProxyMode::Pac) configuration `ConnectivityManager` reports by
+/// Resolves the [`PacSource::Url`] configuration `ConnectivityManager` reports by
 /// asking `ProxySelector.getDefault().select(uri)`.
 ///
-/// The selector answers from the system settings as they are at the call, not from the
-/// [`ProxyConfig`] passed in, so only a `Pac` mode that came from
-/// [`ConnectivityManager`](ProxyConfigSource::ConnectivityManager) is resolved, and only
-/// while the system still names the same PAC URL. The framework is reached the way reading the
-/// settings reaches it: through the `JavaVM` and `Context` the host gave `android::init`,
+/// The selector reads the system settings at the time of the call, not the [`ProxyConfig`]
+/// passed in. So only a `Pac` mode that came from
+/// [`ConnectivityManager`](ProxyConfigSource::ConnectivityManager) is resolved, and only while
+/// the system still names the same PAC URL. The framework is reached the same way as when
+/// reading the settings: through the `JavaVM` and `Context` the host gave `android::init`,
 /// or else the ones it registered with `ndk-context`.
 ///
 /// [`PacPolicy`](crate::pac::PacPolicy) does not apply: the system service runs the script
 /// with real DNS.
 ///
-/// The selector answers `DIRECT` when the PAC service is unreachable or fails, and when the
-/// script answers only with entries it cannot parse (it takes `DIRECT`, `PROXY` and `SOCKS`,
-/// not `HTTPS` or `SOCKS5`), so a [`Direct`](ProxyStep::Direct) from this resolver can stand
-/// for any of those.
+/// The selector returns `DIRECT` when the PAC service is unreachable or fails. It also
+/// returns `DIRECT` when the script returns only entries it cannot parse. It parses `DIRECT`,
+/// `PROXY` and `SOCKS`, not `HTTPS` or `SOCKS5`. So a [`Direct`](ProxyStep::Direct) from this
+/// resolver can mean any of those.
 #[derive(Debug, Clone, Default)]
 pub struct AndroidPacResolver {
     _private: (),
 }
 
 impl AndroidPacResolver {
-    /// A resolver.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -47,37 +40,36 @@ impl AndroidPacResolver {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the framework cannot be reached, the system settings no longer
-    /// name the PAC URL `config` holds, or the process's default `ProxySelector` is not the
-    /// system's PAC selector (it is installed a moment after a switch to PAC, and an app
-    /// can replace it), [`Error::PacInvalidResult`] for an answer with no element a client
-    /// could use (an unusable element beside a usable one is skipped), and
-    /// [`resolve`](crate::resolve())'s errors for every other mode.
+    /// [`Error::Io`] when the framework cannot be reached, when the system settings no longer
+    /// name the PAC URL `config` holds, or when the process's default `ProxySelector` is not
+    /// the system's PAC selector. The system installs that selector a moment after a switch to
+    /// PAC, and an app can replace it. [`Error::PacInvalidResult`] when the answer has no
+    /// element a client could use; an unusable element next to a usable one is skipped. For
+    /// every other mode, the errors of [`resolve`](crate::resolve()).
     pub fn resolve_config(&self, config: &ProxyConfig, url: &Url) -> Result<Vec<ProxyStep>, Error> {
-        let mode = &config.effective;
-        match mode {
-            ProxyMode::Pac { .. } | ProxyMode::PacInline { .. } | ProxyMode::WpadAutoDetect
+        let effective = config.effective();
+        match effective {
+            Effective::Pac(PacSource::Url(_) | PacSource::Inline(_)) | Effective::AutoDetect
                 if !crate::endpoint::has_request_host(url) =>
             {
                 Ok(vec![ProxyStep::Direct])
             }
-            ProxyMode::Pac { url: pac_url, .. }
-                if config.source(ProxyConfigSource::ConnectivityManager) == Some(mode) =>
+            Effective::Pac(PacSource::Url(pac_url))
+                if config.primary().is_some_and(|record| {
+                    record.source == ProxyConfigSource::ConnectivityManager
+                }) =>
             {
                 resolve(url, pac_url)
             }
-            _ => crate::resolve::resolve(config, url),
+            _ => crate::resolve::resolve_effective(effective, url),
         }
     }
 }
 
-// Limitation: no timeout of its own; the framework's binder call is the only bound. Run
-// it on a thread that may wait, and add a deadline if a PAC service is seen to hang.
 fn resolve(url: &Url, pac_url: &Url) -> Result<Vec<ProxyStep>, Error> {
     let target = crate::pac::sanitize_url(url);
     let (live, selected) =
         crate::sys::android::select(&crate::sys::proxy_info::java_uri_text(&target))?;
-    // A selector answering for other settings would answer for a later snapshot.
     let live = live.and_then(|live| Url::parse(&live).ok());
     if live.as_ref() != Some(pac_url) {
         return Err(Error::io(

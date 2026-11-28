@@ -13,6 +13,42 @@ changes.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+Built from crate 0.4.0, which changes some routing answers. Breaking changes to the
+bindings' API are under `### Changed (breaking)`.
+
+### Changed (breaking)
+
+- The whole-configuration view (Node `toJSON()`, Python `to_dict()`) has no `mode`; each
+  source carries `settings`, `effective` and `rejected`.
+- The diagnostics key `fallbacks` is `unreadable`, and `rejected` holds
+  `{kind, source, key, value}` objects instead of text.
+- Names in the diagnostics and the whole-configuration view are kebab-case.
+- macOS, iOS, GNOME and KDE: a switched-off scheme has no entry in `proxies` instead of a
+  `disabled` one.
+- `ERR_INVALID_PROXY_URL` is removed; a PAC URL that does not parse is
+  `ERR_PROXY_ENTRY_UNUSABLE`.
+- Python: `ERR_INVALID_ARG_VALUE` raises `InvalidArgValueError`, a `ValueError`.
+- Node: `Snapshot.routeNative(url)` is removed; use `routeAsync(url, { pac: 'native' })`.
+
+### Added
+
+- `health()` on a watcher, `bypass` on `route()`, and `precedence: "only"`, which reads no
+  OS settings.
+
+### Changed
+
+- A `*_proxy` or `no_proxy` that does not parse takes precedence as a valid one would.
+- Python: without `env`, `read()` and `watch()` read `os.environ`.
+
+### Fixed
+
+- Python, free-threaded build: writing `os.environ` during `read()` or `watch()` no longer
+  crashes.
+- Node: `policy.timeoutMs` and `utcOffsetSeconds` past 32 bits throw instead of wrapping.
+- C: a rejected value holding a NUL byte no longer fails the whole read.
+
 ## [0.2.1] - 2026-10-13
 
 Built from crate 0.3.1, which changes some routing answers (a PAC result split at ASCII

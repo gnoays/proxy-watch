@@ -11,7 +11,6 @@ const { readSync, watch, watchSync } = createRequire(import.meta.url)(addon);
 
 const env = { https_proxy: 'http://proxy.example:3128' };
 
-// Runs `script` in a fresh Node with `addon` bound, and returns what it printed.
 function node(script, extraEnv = {}) {
   return execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     env: { ...process.env, ...extraEnv, ADDON: addon },
@@ -35,18 +34,48 @@ for (const [name, start, startWith] of [
       { ...watcher.current().route('https://a.example/') },
       { ...readSync({ env }).route('https://a.example/') },
     );
+    const { degraded, hasLiveNotifications, pollIntervalMs, ...rest } = watcher.health();
+    assert.ok(Array.isArray(degraded));
+    assert.equal(typeof hasLiveNotifications, 'boolean');
+    assert.equal(pollIntervalMs, null);
+    assert.deepEqual(rest, {});
     watcher.close();
     watcher.close();
     assert.throws(() => watcher.current(), { code: 'ERR_WATCHER_CLOSED' });
+    assert.throws(() => watcher.health(), { code: 'ERR_WATCHER_CLOSED' });
   });
 
   test(`${name}: options are checked before anything starts`, () => {
     assert.throws(() => start({ precedence: 'sideways' }), { code: 'ERR_INVALID_ARG_VALUE' });
-    // A number, not a u32, so that -1 is refused rather than wrapped to 49 days.
+    assert.throws(() => start({ precedence: 'only' }), { code: 'ERR_INVALID_ARG_VALUE' });
+    const autoConfig = { url: 'http://wpad.example/proxy.pac' };
+    assert.throws(() => start({ precedence: 'only', autoConfig }), { code: 'ERR_INVALID_ARG_VALUE' });
+    assert.throws(() => start({ autoConfig }), { code: 'ERR_INVALID_ARG_VALUE' });
     for (const pollIntervalMs of [-1, NaN, Infinity]) {
       assert.throws(() => start({ pollIntervalMs }), { code: 'ERR_INVALID_ARG_VALUE' }, `${pollIntervalMs}`);
     }
+    assert.throws(
+      () => start({ pollIntervalMs: -1e300 }),
+      (error) => error.code === 'ERR_INVALID_ARG_VALUE' && error.message.includes(' -1e300 '),
+    );
     assert.throws(() => startWith(5), { code: 'ERR_INVALID_ARG_TYPE' });
+  });
+
+  test(`${name}: an interval of 0, or past every timer, is taken`, async () => {
+    for (const pollIntervalMs of [0, 1e20, 1e300, Number.MAX_VALUE]) {
+      const watcher = await start({ env, pollIntervalMs });
+      if (pollIntervalMs === 0) assert.equal(watcher.health().pollIntervalMs, 0);
+      watcher.close();
+    }
+  });
+
+  test(`${name}: health reports the interval as given, before it is raised`, async () => {
+    const watcher = await start({ env, pollIntervalMs: 50 });
+    try {
+      assert.equal(watcher.health().pollIntervalMs, 50);
+    } finally {
+      watcher.close();
+    }
   });
 }
 
@@ -71,8 +100,6 @@ worker.on('exit', (code) => console.log('worker exit', code));
   assert.equal(node(script), 'worker exit 0\n');
 });
 
-// `close()` takes back the cleanup hook it frees, so the worker's teardown runs only the
-// hooks of the watchers still open.
 test('a worker can exit after closing some of its watchers', () => {
   const script = `${prelude}
 import { Worker } from 'node:worker_threads';
@@ -88,14 +115,14 @@ worker.on('exit', (code) => console.log('worker exit', code));
   assert.equal(node(script), 'worker exit 0\n');
 });
 
-test('a worker can exit with a read, a routeNative and a watch pending', () => {
+test('a worker can exit with a read, a routeAsync and a watch pending', () => {
   const script = `${prelude}
 import { Worker } from 'node:worker_threads';
 const worker = new Worker(\`
   const { createRequire } = process.getBuiltinModule('node:module');
   const { read, readSync, watch } = createRequire(process.env.ADDON)(process.env.ADDON);
   read();
-  readSync().routeNative('https://a.example/');
+  readSync().routeAsync('https://a.example/', { pac: 'native' });
   watch(() => {});
   process.exit(0);
 \`, { eval: true });
@@ -104,7 +131,6 @@ worker.on('exit', (code) => console.log('worker exit', code));
   assert.equal(node(script), 'worker exit 0\n');
 });
 
-// KDE's store is a file, so a private XDG_CONFIG_HOME makes the change hermetic.
 test('a change reaches onChange', { skip: process.platform !== 'linux' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'proxy-watch-'));
   try {
@@ -132,9 +158,7 @@ writeFileSync(process.env.XDG_CONFIG_HOME + '/kioslaverc',
   }
 });
 
-// Each shape a route takes from the OS, under each precedence: the environment outranks
-// the OS before it, the OS outranks the environment after it, and ignore leaves it out.
-test('each OS mode reaches the route in its own shape under each precedence', { skip: process.platform !== 'linux' }, () => {
+test('each OS setting reaches the route in its own shape under each precedence', { skip: process.platform !== 'linux' }, () => {
   const script = `${prelude}
 const { readSync } = createRequire(import.meta.url)(process.env.ADDON);
 const env = { https_proxy: 'http://env.example:3128' };
@@ -164,8 +188,6 @@ for (const precedence of ['ignore', 'before-system', 'after-system']) {
   }
 });
 
-// A PAC URL from the OS with the body the caller fetched: QuickJS runs it under the policy,
-// and the defaults place the script off every network.
 test('quickjs runs a fetched script under the policy, on either thread', {
   skip: process.platform !== 'linux' || !['x64', 'arm64', 'arm'].includes(process.arch),
 }, () => {
@@ -202,9 +224,6 @@ try {
   }
 });
 
-// The pump delivers while the JavaScript thread is blocked, so the call is queued when
-// `close()` runs. On a slow machine the call may not be queued yet, and the test passes
-// without having reached the window; it cannot fail for that reason.
 test('onChange is not called once close() has returned', { skip: process.platform !== 'linux' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'proxy-watch-'));
   try {
@@ -228,9 +247,6 @@ setTimeout(() => console.log('late calls ' + late), 300);
   }
 });
 
-// The worker thread starts after `XDG_CONFIG_HOME` moves to an empty directory, so only the
-// copy taken at the call still points at the proxy. One worker thread, held by `pbkdf2`,
-// fixes that order.
 test('read() and watch() read the environment copied at the call', { skip: process.platform !== 'linux' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'proxy-watch-'));
   const empty = mkdtempSync(join(tmpdir(), 'proxy-watch-'));

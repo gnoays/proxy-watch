@@ -1,41 +1,11 @@
-//! `pac-macos-native` / `pac-ios-native`: PAC through CFNetwork (`cfg(pac_cfnetwork)`, which
-//! `build.rs` sets for either feature on its own OS; no-op elsewhere).
-//!
-//! Two entry points, both CFNetwork's asynchronous `Execute` calls pumped on the
-//! caller's thread:
-//!
-//! * [`CfNetworkPacEvaluator`]: a [`PacEvaluator`](super::PacEvaluator) for a body you
-//!   already have (`CFNetworkExecuteProxyAutoConfigurationScript`). Unlike WinHTTP, CFNetwork
-//!   takes a body, so [`ProxyMode::PacInline`](crate::ProxyMode::PacInline) has a native
-//!   answer here.
-//! * [`CfNetworkPacResolver`]: downloads and evaluates a PAC URL
-//!   (`CFNetworkExecuteProxyAutoConfigurationURL`), and, after `with_wpad(true)`, resolves
-//!   [`ProxyMode::WpadAutoDetect`](crate::ProxyMode::WpadAutoDetect) through the PAC URL the
-//!   system settings name (`CFNetworkCopyProxiesForURL`).
-//!
-//! Every script execution runs in a private run loop mode under one process-wide lock:
-//! CFNetwork's PAC calls are not safe to run concurrently, and Chromium's `ProxyResolverApple`
-//! serialises them the same way. Once the lock is held the execution is bounded by the
-//! timeout, and when the timeout expires the run loop source is invalidated, which stops the
-//! callback from ever being delivered, and the result is [`Error::PacTimeout`]. Only the run
-//! loop wait is cut short. The synchronous calls count against the timeout but always run to
-//! completion: the wait for the lock, the empty-dictionary `CFNetworkCopyProxiesForURL` made
-//! under the lock before every execution, and, for WPAD, the system-settings read and the
-//! `CFNetworkCopyProxiesForURL` that picks the PAC URL, both made before the lock.
-//!
-//! The mapping from CFNetwork's proxy dictionaries to [`ProxyStep`]s is compiled on every OS
-//! under `cfg(test)` so that it is tested where it is written.
-
 use crate::error::Error;
 use crate::resolve::ProxyStep;
 
-// One entry of the array CFNetwork hands back, read out of its dictionary.
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
     kind: EntryKind,
     host: Option<String>,
     port: Option<i64>,
-    // The script's address, for an `AutoConfigUrl` entry.
     pac_url: Option<String>,
 }
 
@@ -45,31 +15,10 @@ enum EntryKind {
     Http,
     Https,
     Socks,
-    // Only the answer for the system settings carries one; a script's answer never does.
-    // `walk_system_entries` runs it, and `entries_to_steps` skips it like `Other`.
     AutoConfigUrl,
-    // FTP, `AutoConfigurationJavaScript`, or a type a later macOS adds. Skipped, as Chromium
-    // skips them.
     Other,
 }
 
-// Convert CFNetwork's entries into a fallback chain.
-//
-// Each entry is written back as the `FindProxyForURL` candidate it came from and the whole
-// chain goes through [`parse_find_proxy_result`](super::parse_find_proxy_result), so this
-// engine collapses repeats, reads a bare `SOCKS` as SOCKS4 and fills default ports exactly
-// as the JS engines do. CFNetwork has one SOCKS type, so a script's `SOCKS` arrives here as
-// SOCKS4; its `HTTPS` and `SOCKS5` entries never arrive, because CFNetwork drops them, for
-// an `http:` and an `https:` URL alike (measured on macOS for `HTTPS`). `kCFProxyTypeHTTPS`
-// names the destination's scheme, not the proxy's: a script's `PROXY p:3128` comes back as
-// that type for an `https:` URL. It is written back as `PROXY`, as Chromium
-// (`GetProxyServerScheme`), .NET and Qt read it. CFNetwork splits a
-// bracketed IPv6 proxy at its first colon (`[2001:db8::1]:3128` arrives as host `[2001`,
-// port 0); the bracket check below drops that entry.
-//
-// A host that could split a candidate (`;`, whitespace) or that carries a bracket is dropped
-// rather than written back: CFNetwork has parsed it once, and a second parse must
-// not see more candidates than CFNetwork returned.
 fn entries_to_steps(entries: &[Entry]) -> Result<Vec<ProxyStep>, Error> {
     let mut candidates = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -96,15 +45,20 @@ fn entries_to_steps(entries: &[Entry]) -> Result<Vec<ProxyStep>, Error> {
             host.to_owned()
         };
         candidates.push(match entry.port {
-            Some(port @ 1..=65535) => format!("{keyword} {host}:{port}"),
+            Some(port @ 0..=65535) => format!("{keyword} {host}:{port}"),
             _ => format!("{keyword} {host}"),
         });
     }
     if candidates.is_empty() {
-        // The entries are named so an answer CFNetwork reshaped can be told from an empty one.
         let seen: Vec<String> = entries
             .iter()
-            .map(|entry| format!("{:?} {:?}:{:?}", entry.kind, entry.host, entry.port))
+            .map(|entry| {
+                let host = entry
+                    .host
+                    .as_deref()
+                    .map(crate::util::redact_offending_token);
+                format!("{:?} {host:?}:{:?}", entry.kind, entry.port)
+            })
             .collect();
         return Err(Error::pac_invalid_result(format!(
             "CFNetwork returned {} proxy entries, none of them usable: [{}]",
@@ -115,14 +69,6 @@ fn entries_to_steps(entries: &[Entry]) -> Result<Vec<ProxyStep>, Error> {
     super::parse_find_proxy_result(&candidates.join("; "))
 }
 
-// Walk the answer `CFNetworkCopyProxiesForURL` gives for the system settings, in its
-// failover order.
-//
-// A PAC entry runs through `run`, which answers `Ok(None)` for a WPAD miss and nothing
-// else; the walk then moves to the next entry, and misses to the end of the array are
-// Direct, as a WPAD miss is on Windows. The first entry that is not a PAC ends the walk: it
-// and the entries after it are converted as CFNetwork gave them, which is also how a target
-// the `ExceptionsList` covers comes back. An empty array is an error, not Direct.
 fn walk_system_entries(
     entries: &[Entry],
     mut run: impl FnMut(&str) -> Result<Option<Vec<ProxyStep>>, Error>,
@@ -143,12 +89,6 @@ fn walk_system_entries(
     Ok(vec![ProxyStep::Direct])
 }
 
-// Whether a failed PAC download is a WPAD miss: the script's host is the single label
-// `wpad` and CFNetwork could not resolve it (`NSURLErrorDomain` -1003,
-// `NSURLErrorCannotFindHost`), which is what discovery-only settings give on a network with
-// no WPAD, in about a millisecond. A refused connection (-1004) means something answers for
-// `wpad`, and a URL from DHCP names the server the network chose; both stay errors, so that
-// a configured proxy that fails is never read as no proxy.
 fn is_wpad_miss(pac_url: &str, domain: &str, code: isize) -> bool {
     domain == "NSURLErrorDomain"
         && code == -1003
@@ -174,7 +114,8 @@ mod native {
     use core_foundation::error::{CFError, CFErrorRef};
     use core_foundation::number::CFNumber;
     use core_foundation::runloop::{
-        CFRunLoop, CFRunLoopSource, CFRunLoopSourceInvalidate, CFRunLoopSourceRef,
+        CFRunLoop, CFRunLoopRunResult, CFRunLoopSource, CFRunLoopSourceInvalidate,
+        CFRunLoopSourceRef,
     };
     use core_foundation::string::{CFString, CFStringRef, kCFStringEncodingUTF8};
     use core_foundation::url::{CFURL, CFURLCreateWithBytes, CFURLRef};
@@ -183,22 +124,18 @@ mod native {
     use super::{Entry, EntryKind, entries_to_steps, is_wpad_miss, walk_system_entries};
     use crate::config::{ProxyConfig, ProxyConfigSource};
     use crate::error::Error;
-    use crate::mode::ProxyMode;
     use crate::pac::{PacEvaluator, PacScript};
     use crate::resolve::ProxyStep;
+    use crate::settings::Effective;
+    use crate::settings::PacSource;
 
     /// Default budget (5 s) for one CFNetwork resolution, same as
     /// [`DEFAULT_PAC_TIMEOUT`](crate::pac::DEFAULT_PAC_TIMEOUT); for
     /// [`CfNetworkPacResolver`] it also covers the download.
     pub const DEFAULT_CFNETWORK_PAC_TIMEOUT: Duration = Duration::from_secs(5);
 
-    // The run loop mode the calls are pumped in. Private, so that nothing else scheduled on
-    // the caller's run loop runs while this one waits, and nothing here runs in theirs.
     const RUN_LOOP_MODE: &str = "proxy-watch.cfnetwork-pac";
 
-    // `CFStreamClientContext`, spelled out: `core-foundation` 0.10 keeps its `stream` module
-    // private, and its `-sys` twin declares the three callbacks non-nullable where CFNetwork
-    // takes NULL.
     #[repr(C)]
     struct ClientContext {
         version: CFIndex,
@@ -210,8 +147,6 @@ mod native {
 
     type ResultCallback = unsafe extern "C" fn(*mut c_void, CFArrayRef, CFErrorRef);
 
-    // Hand-written for the reason `SCError` is in `src/sys/mac/mod.rs`: a small surface, and
-    // the crates that bind it would bring a second copy of the CF types.
     #[link(name = "CFNetwork", kind = "framework")]
     unsafe extern "C" {
         static kCFProxyTypeKey: CFStringRef;
@@ -240,43 +175,32 @@ mod native {
         ) -> CFRunLoopSourceRef;
     }
 
-    // The scope the live system settings are reported under, which WPAD resolves from.
     #[cfg(target_os = "macos")]
     const SYSTEM_SOURCE: ProxyConfigSource = ProxyConfigSource::SystemConfigurationState;
     #[cfg(target_os = "ios")]
     const SYSTEM_SOURCE: ProxyConfigSource = ProxyConfigSource::CfNetworkSystemSettings;
 
-    // Serialises every CFNetwork PAC call in the process.
     static LOCK: Mutex<()> = Mutex::new(());
 
-    // `CFString`'s `Display` panics on content it cannot reencode as UTF-8, such as an
-    // unpaired UTF-16 surrogate; `cf_string_to_string` in `src/sys/cf_dict.rs` has the
-    // `core-foundation` internals. What a script answers, or a download fails with, is not
-    // this crate's to vouch for, so text that cannot be read is absent rather than a panic.
     fn text(value: &CFString) -> Option<String> {
         std::panic::catch_unwind(|| value.to_string()).ok()
     }
 
-    // What the callback delivered: the proxy array, or the error CFNetwork reported.
     type Answer = Result<Option<CFArray<CFType>>, CFError>;
 
     /// Evaluates a PAC body through `CFNetworkExecuteProxyAutoConfigurationScript`.
     ///
     /// **[`PacPolicy`](crate::pac::PacPolicy) does not apply**: `dnsResolve` and
     /// `myIpAddress` answer from the real network. The `host` argument of
-    /// [`evaluate`](PacEvaluator::evaluate) is not used (CFNetwork takes the target URL and
-    /// derives the host itself), and the URL is passed through
-    /// [`sanitize_url`](crate::pac::sanitize_url) first.
+    /// [`evaluate`](PacEvaluator::evaluate) is not used (CFNetwork derives it from the URL),
+    /// and the URL is passed through [`sanitize_url`](crate::pac::sanitize_url) first.
     ///
     /// CFNetwork hands the script the target's scheme and host only (`url` is
     /// `http://example.net/` for `http://example.net/some/path`) and drops the `HTTPS` and
-    /// `SOCKS5` entries of its answer (measured on macOS with an `http:` target, and for
-    /// `HTTPS` with an `https:` one too). An answer
-    /// made only of those is [`Error::PacInvalidResult`]; one that falls back to `DIRECT`
-    /// after them comes back as `DIRECT` alone, where the JS engines would try the proxy
-    /// first. `SOCKS` comes back as [`ProxyStep::Socks4`]. An IPv6 literal proxy
-    /// (`PROXY [2001:db8::1]:3128`) comes back from CFNetwork cut at its first colon and is
-    /// dropped the same way.
+    /// `SOCKS5` entries of its answer. An answer made only of those is
+    /// [`Error::PacInvalidResult`]; one that falls back to `DIRECT` after them comes back as
+    /// `DIRECT` alone. `SOCKS` comes back as [`ProxyScheme::Socks4`](crate::ProxyScheme::Socks4). An IPv6 literal proxy
+    /// (`PROXY [2001:db8::1]:3128`) is dropped too: CFNetwork cuts it at its first colon.
     #[derive(Debug, Clone)]
     pub struct CfNetworkPacEvaluator {
         timeout: Duration,
@@ -301,7 +225,6 @@ mod native {
             Ok(Self { timeout })
         }
 
-        /// The per-evaluation budget.
         #[must_use]
         pub fn timeout(&self) -> Duration {
             self.timeout
@@ -327,10 +250,10 @@ mod native {
 
     /// Downloads and evaluates a PAC URL through `CFNetworkExecuteProxyAutoConfigurationURL`.
     ///
-    /// [`Pac`](ProxyMode::Pac): CFNetwork fetches and runs the script.
-    /// [`PacInline`](ProxyMode::PacInline): the body runs through CFNetwork as
+    /// [`PacSource::Url`]: CFNetwork fetches and runs the script.
+    /// [`PacSource::Inline`]: the body runs through CFNetwork as
     /// [`CfNetworkPacEvaluator`] does. Direct/Manual: [`resolve`](crate::resolve()).
-    /// [`WpadAutoDetect`](ProxyMode::WpadAutoDetect): [`Error::PacNotSupported`] unless
+    /// [`Effective::AutoDetect`]: [`Error::PacNotSupported`] unless
     /// [`with_wpad(true)`](Self::with_wpad) and the snapshot's system-settings scope
     /// ([`resolve_config`](Self::resolve_config)). **[`PacPolicy`](crate::pac::PacPolicy) does not
     /// apply.**
@@ -363,33 +286,27 @@ mod native {
             })
         }
 
-        /// The per-resolution budget, counted from the call: waiting for another CFNetwork
-        /// PAC call in the process spends it too, and runs to that call's end even past it.
+        /// The per-resolution budget, counted from the call. Waiting for another CFNetwork
+        /// PAC call in the process uses it too, and that wait lasts until the other call
+        /// ends, even past the budget.
         #[must_use]
         pub fn timeout(&self) -> Duration {
             self.timeout
         }
 
-        /// Allow [`WpadAutoDetect`](ProxyMode::WpadAutoDetect). Off by default: discovery
-        /// asks the local network where the PAC script is, and whoever answers for `wpad`
-        /// there chooses the proxy.
+        /// Allow [`Effective::AutoDetect`]. Off by default: whoever
+        /// answers for `wpad` on the local network chooses the proxy.
         ///
         /// On, [`resolve_config`](Self::resolve_config) asks CFNetwork for the system
         /// settings' answer (`CFNetworkCopyProxiesForURL` with
-        /// `CFNetworkCopySystemProxySettings`) and runs the PAC URL it names: with
-        /// discovery alone, `http://wpad/wpad.dat`, or the URL DHCP option 252 handed the
-        /// system. Which of DNS and DHCP CFNetwork asks first is its own choice.
+        /// `CFNetworkCopySystemProxySettings`) and runs the PAC URL it names:
+        /// `http://wpad/wpad.dat`, or the URL DHCP option 252 handed the system.
         ///
-        /// An unresolvable `wpad` host (`NSURLErrorDomain` -1003) is a miss: the next
-        /// entry in CFNetwork's answer is tried, and misses to the end of it resolve Direct.
-        /// Every other failure is an error, where a client that takes a failed
-        /// script for no proxy answers Direct. That rule is this crate's own (.NET, Envoy,
-        /// Chromium and libproxy branch on no error code) and it rests on measuring what
-        /// discovery-only settings give on a network with no WPAD.
+        /// An unresolvable `wpad` host (`NSURLErrorDomain` -1003) is a miss: the next entry
+        /// is tried, and misses to the end resolve Direct. Every other failure is an error.
         ///
-        /// Off, a Mac with discovery on is [`Error::PacNotSupported`] here, while clients
-        /// that ignore the discovery flag (Firefox, .NET) run `http://wpad/wpad.dat` as an
-        /// ordinary PAC URL on the same machine.
+        /// Off, a Mac with discovery on is [`Error::PacNotSupported`] here, unless the record
+        /// in force holds a script beside discovery.
         ///
         /// CFNetwork may answer from a PAC result another process cached.
         #[must_use]
@@ -398,7 +315,6 @@ mod native {
             self
         }
 
-        /// Whether [`WpadAutoDetect`](ProxyMode::WpadAutoDetect) is resolved.
         #[must_use]
         pub fn wpad(&self) -> bool {
             self.wpad
@@ -444,7 +360,6 @@ mod native {
             })
         }
 
-        // [`ProxyMode::WpadAutoDetect`], from the settings the system holds now.
         fn resolve_wpad(&self, url: &Url) -> Result<Vec<ProxyStep>, Error> {
             let deadline = Instant::now().checked_add(self.timeout);
             let target = cf_url(crate::pac::sanitize_url(url).as_str())?;
@@ -461,16 +376,12 @@ mod native {
             self.resolve_with_settings(deadline, &target, &settings)
         }
 
-        // The walk over CFNetwork's answer for `settings`, which the system hands
-        // `resolve_wpad` and a test can build.
         fn resolve_with_settings(
             &self,
             deadline: Option<Instant>,
             target: &CFURL,
             settings: &CFDictionary,
         ) -> Result<Vec<ProxyStep>, Error> {
-            // The snapshot said discovery; settings that no longer run a script belong to a
-            // later snapshot, and answering from them would answer for that one.
             if !runs_a_script(settings) {
                 return Err(Error::io(
                     "CFNetwork resolving WPAD",
@@ -508,43 +419,63 @@ mod native {
         /// Like [`resolve_with_pac`](crate::resolve_with_pac) but CFNetwork fetches and runs
         /// the script. A URL with no host is Direct in every PAC mode.
         ///
-        /// `WpadAutoDetect` reads the live system settings, so it is resolved only for a
-        /// `config` whose effective mode is its
+        /// [`Effective::AutoDetect`] reads the live system settings. It is resolved only when
+        /// the effective answer comes from the
         /// [`SystemConfigurationState`](ProxyConfigSource::SystemConfigurationState) entry
-        /// (on iOS, its `CfNetworkSystemSettings` one), the scope those settings are. Where
-        /// a snapshot has the discovery switch and a PAC URL both on, that scope carries
-        /// the URL alone and the mode is `Pac`.
+        /// (on iOS, `CfNetworkSystemSettings`). A record from another scope that
+        /// holds a script beside discovery, such as `Setup:` with both on, is answered from
+        /// the script: CFNetwork uses the URL of a dictionary it is handed and does not run
+        /// discovery for it.
         ///
         /// # Errors
         ///
-        /// [`Error::PacNotSupported`] for `WpadAutoDetect` without
-        /// [`with_wpad(true)`](Self::with_wpad) or from another scope, plus
-        /// [`resolve`](Self::resolve)'s errors and [`CfNetworkPacEvaluator`]'s for
-        /// `PacInline`, and, for the Direct/Manual arm, [`resolve`](crate::resolve())'s.
+        /// [`Error::PacNotSupported`] for discovery without
+        /// [`with_wpad(true)`](Self::with_wpad) or from another scope with no script, plus
+        /// [`resolve`](Self::resolve)'s errors, [`CfNetworkPacEvaluator`]'s for an inline
+        /// script, and [`resolve`](crate::resolve())'s for Direct, static proxies and an
+        /// unusable script.
         pub fn resolve_config(
             &self,
             config: &ProxyConfig,
             url: &Url,
         ) -> Result<Vec<ProxyStep>, Error> {
-            let mode = &config.effective;
+            let effective = config.effective();
             let has_host = crate::endpoint::has_request_host(url);
-            match mode {
-                ProxyMode::Direct | ProxyMode::Manual { .. } => {
-                    crate::resolve::resolve(config, url)
+            match effective {
+                Effective::Direct
+                | Effective::Manual(_)
+                | Effective::Pac(PacSource::Unusable(_)) => {
+                    crate::resolve::resolve_effective(effective, url)
                 }
-                ProxyMode::Pac { .. } | ProxyMode::PacInline { .. } | ProxyMode::WpadAutoDetect
-                    if !has_host =>
-                {
+                Effective::Pac(_) | Effective::AutoDetect if !has_host => {
                     Ok(vec![ProxyStep::Direct])
                 }
-                ProxyMode::WpadAutoDetect
-                    if self.wpad && config.source(SYSTEM_SOURCE) == Some(mode) =>
+                Effective::AutoDetect
+                    if self.wpad
+                        && config
+                            .primary()
+                            .is_some_and(|record| record.source == SYSTEM_SOURCE) =>
                 {
                     self.resolve_wpad(url)
                 }
-                ProxyMode::WpadAutoDetect => Err(Error::PacNotSupported { mode: "wpad" }),
-                ProxyMode::Pac { url: pac_url, .. } => self.resolve(url, pac_url),
-                ProxyMode::PacInline { script, .. } => evaluate_script(script, url, self.timeout),
+                Effective::AutoDetect => {
+                    match config
+                        .primary()
+                        .and_then(|record| record.settings.pac.as_ref())
+                    {
+                        Some(PacSource::Url(pac_url)) => self.resolve(url, pac_url),
+                        Some(PacSource::Inline(script)) => {
+                            evaluate_script(script, url, self.timeout)
+                        }
+                        _ => Err(Error::PacNotSupported {
+                            mode: crate::AutoConfigMode::Wpad,
+                        }),
+                    }
+                }
+                Effective::Pac(PacSource::Url(pac_url)) => self.resolve(url, pac_url),
+                Effective::Pac(PacSource::Inline(script)) => {
+                    evaluate_script(script, url, self.timeout)
+                }
             }
         }
     }
@@ -562,8 +493,6 @@ mod native {
         Ok(())
     }
 
-    // Carries CFNetwork's error domain and code only: the PAC URL can carry
-    // `user:password@`.
     fn url_error(error: &CFError) -> Error {
         Error::io(
             "CFNetwork resolving a PAC URL",
@@ -577,7 +506,6 @@ mod native {
         )
     }
 
-    // Whether the system settings run a script, from a URL or by discovery.
     fn runs_a_script(settings: &CFDictionary) -> bool {
         ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
             .into_iter()
@@ -585,11 +513,12 @@ mod native {
                 let key = CFString::from_static_string(key);
                 settings
                     .find(key.as_concrete_TypeRef().cast::<c_void>())
-                    // SAFETY: a value borrowed from `settings`, retained by the wrapper.
+                    // SAFETY: a value borrowed from `settings`, a CF object and never NULL in a
+                    // `CFDictionary` of CF types; the wrapper retains it.
                     .map(|value| unsafe { CFType::wrap_under_get_rule(*value) })
                     .and_then(|value| value.downcast::<CFNumber>())
                     .and_then(|value| value.to_i64())
-                    == Some(1)
+                    .is_some_and(|value| value != 0)
             })
     }
 
@@ -602,7 +531,8 @@ mod native {
         let script = CFString::new(script);
         let target = cf_url(crate::pac::sanitize_url(url).as_str())?;
         let answer = pump(timeout, deadline, &target, |target, context| {
-            // SAFETY: as in `CfNetworkPacResolver::resolve`.
+            // SAFETY: `script` and `target` are live CF objects for the duration of the call;
+            // the callback and `context` are as in `CfNetworkPacResolver::execute_url`.
             unsafe {
                 CFNetworkExecuteProxyAutoConfigurationScript(
                     script.as_concrete_TypeRef(),
@@ -614,7 +544,6 @@ mod native {
         })?;
         match answer {
             Ok(array) => array_to_steps(array.as_ref()),
-            // Through the masking constructor: the description can quote the script.
             Err(error) => Err(Error::pac_evaluation(format!(
                 "CFNetwork: {} (error {} {})",
                 text(&error.description())
@@ -632,7 +561,7 @@ mod native {
         let length = CFIndex::try_from(text.len())
             .map_err(|_| Error::io("building a CFURL", io::Error::other("URL too long")))?;
         // SAFETY: `text` is valid for `length` bytes for the duration of the call; the base
-        // URL is NULL, which CFNetwork documents as "no base".
+        // URL is NULL, which `CFURLCreateWithBytes` accepts as "no base".
         let raw = unsafe {
             CFURLCreateWithBytes(
                 kCFAllocatorDefault,
@@ -652,9 +581,6 @@ mod native {
         Ok(unsafe { CFURL::wrap_under_create_rule(raw) })
     }
 
-    // Start one `Execute` call through `start` and run the private mode until its callback
-    // has answered or `deadline` has passed; `None` when the budget is too large to add to
-    // the start, and then only the answer ends it. `timeout` is what the error reports.
     fn pump(
         timeout: Duration,
         deadline: Option<Instant>,
@@ -684,7 +610,13 @@ mod native {
         let mode = CFString::from_static_string(RUN_LOOP_MODE);
         let run_loop = CFRunLoop::get_current();
         run_loop.add_source(&source, mode.as_concrete_TypeRef());
+        let attached = AttachedSource {
+            run_loop,
+            source,
+            mode,
+        };
 
+        let mut abandoned = false;
         while answer.is_none() {
             let left = match deadline {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()),
@@ -693,21 +625,40 @@ mod native {
             if left.is_zero() {
                 break;
             }
-            CFRunLoop::run_in_mode(mode.as_concrete_TypeRef(), left, false);
+            let result = CFRunLoop::run_in_mode(attached.mode.as_concrete_TypeRef(), left, false);
+            if answer.is_none() && matches!(result, CFRunLoopRunResult::Finished) {
+                abandoned = true;
+                break;
+            }
         }
 
-        // SAFETY: `source` is a live run loop source. Invalidating it before `answer` and
-        // `context` go out of scope is what guarantees the callback, which writes through
-        // `context.info`, never runs after this function has returned.
-        unsafe { CFRunLoopSourceInvalidate(source.as_concrete_TypeRef()) };
-        run_loop.remove_source(&source, mode.as_concrete_TypeRef());
+        drop(attached);
 
-        answer.ok_or(Error::PacTimeout { timeout })
+        match answer {
+            Some(answer) => Ok(answer),
+            None if abandoned => Err(Error::io(
+                "running a CFNetwork PAC call",
+                io::Error::other("CFNetwork removed the run loop source without answering"),
+            )),
+            None => Err(Error::PacTimeout { timeout }),
+        }
     }
 
-    // rdar://5530166: CFNetwork's `Execute` calls need state that a `CFNetworkCopyProxiesForURL`
-    // call sets up. Apple's CFProxySupportTool and Chromium both make this call with an empty
-    // dictionary before every execution, and so does this.
+    struct AttachedSource {
+        run_loop: CFRunLoop,
+        source: CFRunLoopSource,
+        mode: CFString,
+    }
+
+    impl Drop for AttachedSource {
+        fn drop(&mut self) {
+            // SAFETY: `source` is a live run loop source, owned by this value.
+            unsafe { CFRunLoopSourceInvalidate(self.source.as_concrete_TypeRef()) };
+            self.run_loop
+                .remove_source(&self.source, self.mode.as_concrete_TypeRef());
+        }
+    }
+
     fn warm_up(target: &CFURL) {
         let empty: CFDictionary<CFType, CFType> = CFDictionary::from_CFType_pairs(&[]);
         // SAFETY: both arguments are live CF objects; the result follows the Copy rule and is
@@ -721,7 +672,6 @@ mod native {
         }
     }
 
-    // The result callback, delivered on the pumping thread while `pump` runs its mode.
     unsafe extern "C" fn on_result(client: *mut c_void, proxies: CFArrayRef, error: CFErrorRef) {
         let answer = if error.is_null() {
             // SAFETY: CFNetwork owns `proxies` for the duration of the callback (Get rule);
@@ -733,7 +683,10 @@ mod native {
             Err(unsafe { CFError::wrap_under_get_rule(error) })
         };
         // SAFETY: `client` is `context.info` from `pump`, which points at an
-        // `Option<Answer>` that outlives the source this callback is attached to.
+        // `Option<Answer>` that outlives the source this callback is attached to. CFNetwork
+        // calls back only by performing that source, and `AttachedSource` invalidates it
+        // before the `Option<Answer>` goes: `pump` declares `attached` after `answer` and
+        // `context`, so it drops first, on a panic as well as on return.
         unsafe { *client.cast::<Option<Answer>>() = Some(answer) };
         CFRunLoop::get_current().stop();
     }
@@ -752,7 +705,8 @@ mod native {
         let dict = item.downcast::<CFDictionary>()?;
         let get = |key: CFStringRef| {
             dict.find(key.cast::<c_void>())
-                // SAFETY: a value borrowed from `dict`, retained by the wrapper.
+                // SAFETY: a value borrowed from `dict`, a CF object and never NULL in a
+                // `CFDictionary` of CF types; the wrapper retains it.
                 .map(|value| unsafe { CFType::wrap_under_get_rule(*value) })
         };
         // SAFETY: reading `extern` statics that CFNetwork initialises at load time.
@@ -765,7 +719,8 @@ mod native {
             )
         };
         let kind = get(type_key)?.downcast::<CFString>()?;
-        // SAFETY: as above.
+        // SAFETY: the statics are non-NULL `CFString`s this code does not own, so the Get rule
+        // applies.
         let kind = unsafe {
             if kind == CFString::wrap_under_get_rule(kCFProxyTypeNone) {
                 EntryKind::None
@@ -789,7 +744,6 @@ mod native {
             port: get(port_key)
                 .and_then(|port| port.downcast::<CFNumber>())
                 .and_then(|port| port.to_i64()),
-            // The header types this value `CFURLRef`.
             pac_url: get(pac_key)
                 .and_then(|pac| pac.downcast::<CFURL>())
                 .and_then(|pac| text(&pac.absolute().get_string())),
@@ -808,9 +762,6 @@ mod native {
             CFDictionary::from_CFType_pairs(&pairs).into_untyped()
         }
 
-        // A host CFNetwork hands back holding an unpaired UTF-16 surrogate reads as absent:
-        // the entry is dropped and the answer is the invalid-result error, not a panic on
-        // the caller's thread.
         #[test]
         fn an_unreadable_host_drops_the_entry_instead_of_panicking() {
             let chars: [core_foundation::string::UniChar; 1] = [0xD800];
@@ -846,9 +797,6 @@ mod native {
             ));
         }
 
-        // The whole WPAD path through CFNetwork, with settings built here instead of read
-        // from the machine: the shape of the array CFNetwork returns for them is what the
-        // pure tests of `walk_system_entries` assume and cannot check.
         #[test]
         #[ignore = "asks the network for `wpad` and connects to 127.0.0.1:1"]
         fn system_settings_resolve_through_cfnetwork() {
@@ -866,19 +814,15 @@ mod native {
                 ]
             };
 
-            // Discovery as configd publishes it, on a network with no `wpad`: a miss, with
-            // nothing beneath it.
             let [enable, url] = pac("http://wpad/wpad.dat");
             let discovery = [enable, url, ("ProxyAutoDiscoveryEnable", on.clone())];
             assert_eq!(run(&discovery).unwrap(), vec![ProxyStep::Direct]);
 
-            // A script nothing serves is a failure, not a miss.
             assert!(matches!(
                 run(&pac("http://127.0.0.1:1/p.pac")),
                 Err(Error::Io { .. })
             ));
 
-            // Settings that run no script are refused before CFNetwork is asked.
             assert!(matches!(run(&[]), Err(Error::Io { .. })));
         }
     }
@@ -915,8 +859,6 @@ mod tests {
         }
     }
 
-    // The mapping is the JS engines' reading of the same candidates, so the oracle is
-    // `parse_find_proxy_result` on the string a script would have returned.
     fn same_as(result: &str, entries: &[Entry]) {
         assert_eq!(
             entries_to_steps(entries).unwrap(),
@@ -938,13 +880,15 @@ mod tests {
         );
     }
 
-    // CFNetwork's answer to `PROXY proxy.example:3128; DIRECT` for an `https:` URL, as
-    // measured on macOS: the type is the destination's scheme, and the proxy speaks HTTP.
     #[test]
     fn an_https_entry_is_an_http_proxy_for_an_https_destination() {
         let steps =
             entries_to_steps(&[entry(EntryKind::Https, "proxy.example", 3128), direct()]).unwrap();
-        assert!(matches!(steps[0], ProxyStep::Http(_)), "{steps:?}");
+        assert_eq!(
+            steps[0].scheme(),
+            Some(crate::ProxyScheme::Http),
+            "{steps:?}"
+        );
         assert_eq!(steps[1], ProxyStep::Direct);
     }
 
@@ -953,6 +897,14 @@ mod tests {
         same_as(
             "PROXY [2001:db8::1]:3128",
             &[entry(EntryKind::Http, "2001:db8::1", 3128)],
+        );
+    }
+
+    #[test]
+    fn a_port_of_zero_is_kept_as_the_script_wrote_it() {
+        same_as(
+            "PROXY a.example:0",
+            &[entry(EntryKind::Http, "a.example", 0)],
         );
     }
 
@@ -975,7 +927,6 @@ mod tests {
                 entry(EntryKind::Other, "pac.example", 80),
                 entry(EntryKind::Http, "x.example; PROXY evil.example", 1),
                 entry(EntryKind::Http, "", 1),
-                // What CFNetwork makes of a script's `PROXY [2001:db8::1]:3128`.
                 entry(EntryKind::Http, "[2001", 0),
                 entry(EntryKind::Http, "ok.example", 1),
             ],
@@ -992,6 +943,20 @@ mod tests {
             entries_to_steps(&[entry(EntryKind::Other, "pac.example", 80)]),
             Err(Error::PacInvalidResult { .. })
         ));
+    }
+
+    #[test]
+    fn a_credential_in_an_unusable_entry_host_is_not_shown() {
+        for host in [
+            "alice:my pass@proxy.example",
+            "secret-token@proxy.example;x",
+            "[alice:secret]",
+        ] {
+            let error = entries_to_steps(&[entry(EntryKind::Http, host, 8080)]).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("alice"), "{shown}");
+            assert!(!shown.contains("secret"), "{shown}");
+        }
     }
 
     fn steps(result: &str) -> Vec<ProxyStep> {
@@ -1074,13 +1039,11 @@ mod tests {
             "NSURLErrorDomain",
             -1003
         ));
-        // Refused: something answers for `wpad`.
         assert!(!is_wpad_miss(
             "http://wpad/wpad.dat",
             "NSURLErrorDomain",
             -1004
         ));
-        // A URL DHCP handed over names a server the network chose.
         assert!(!is_wpad_miss(
             "http://pac.corp/wpad.dat",
             "NSURLErrorDomain",

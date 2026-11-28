@@ -1,4 +1,4 @@
-//! An administrator lock on a key whose value never moves, built without root.
+//! An administrator lock on a key whose value does not move, built without root.
 //!
 //! `gnome::was_written` asks three questions, and the second one, `is_writable`, exists
 //! for a single case the other two cannot see: an administrator forcing `mode='none'`, the
@@ -12,7 +12,7 @@
 //! cargo test -p proxy-watch-gnome-tests --test gsettings_lock
 //! ```
 //!
-//! No session bus: reads never go through `ca.desrt.dconf`, only writes do, and this file
+//! No session bus: reads do not go through `ca.desrt.dconf`, only writes do, and this file
 //! writes nothing through GSettings. `dconf` itself is the one thing that can be missing
 //! (Debian ships the compiler in `dconf-cli`, apart from the backend), so that is what the
 //! skip is for.
@@ -32,7 +32,7 @@ use std::process::Command;
 
 use gio::prelude::*;
 
-use proxy_watch::{ProxyConfigSource, ProxyMode};
+use proxy_watch::{Effective, ProxyConfigSource, SourceRecord};
 
 use support::skip_or_fail;
 
@@ -54,8 +54,6 @@ fn a_locked_key_at_its_default_value_is_a_configured_source() {
     // when its engine is first used, so a later write would not be read at all.
     unsafe {
         std::env::set_var("DCONF_PROFILE", &profile);
-        // A private user database, and no `kioslaverc` beside it, so nothing on this
-        // machine reaches the answer.
         std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
         std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
     }
@@ -71,8 +69,6 @@ fn a_locked_key_at_its_default_value_is_a_configured_source() {
         return;
     }
 
-    // The fixture's own three properties, one per question `was_written` asks. If any of
-    // these stops holding, the assertion below would be measuring something else.
     let settings = gio::Settings::new(SCHEMA);
     assert!(
         settings.user_value("mode").is_none(),
@@ -96,8 +92,10 @@ fn a_locked_key_at_its_default_value_is_a_configured_source() {
 
     let config = proxy_watch::read().expect("reading a locked GSettings tree");
     assert_eq!(
-        config.source(ProxyConfigSource::GSettings),
-        Some(&ProxyMode::Direct),
+        config
+            .source(ProxyConfigSource::GSettings)
+            .map(SourceRecord::effective),
+        Some(Effective::Direct),
         "a locked mode is a decision an administrator made, not the schema speaking: {:?}",
         config.sources
     );
@@ -110,9 +108,6 @@ fn a_locked_key_at_its_default_value_is_a_configured_source() {
 fn compile_the_locked_profile(root: &Path) -> Option<std::path::PathBuf> {
     let keyfiles = root.join("db.d");
     std::fs::create_dir_all(keyfiles.join("locks")).expect("creating the fixture directory");
-    // An administrator default equal to the schema default. Written as well as locked so
-    // that the file-db is a store with something in it, which is the shape a site profile
-    // has; the crate answers to the lock.
     std::fs::write(keyfiles.join("00-proxy"), "[system/proxy]\nmode='none'\n")
         .expect("writing the administrator default");
     std::fs::write(keyfiles.join("locks/proxy"), format!("{LOCKED_PATH}\n"))
@@ -139,7 +134,6 @@ fn compile_the_locked_profile(root: &Path) -> Option<std::path::PathBuf> {
     );
 
     let profile = root.join("profile");
-    // `user-db:` first and unlocked, so the store as a whole stays writable.
     std::fs::write(
         &profile,
         format!("user-db:user\nfile-db:{}\n", database.display()),

@@ -1,0 +1,38 @@
+name: Changelog notes
+description: >-
+  Writes the pushed tag's changelog section to a file, without its heading line and the
+  link-reference lines, up to the next "## " heading. Fails when the section is missing or
+  empty.
+inputs:
+  changelog:
+    description: Path of the changelog, relative to the checkout.
+    required: true
+  tag-prefix:
+    description: What precedes the version in the tag name, such as "v".
+    required: true
+outputs:
+  path:
+    description: The file holding the notes.
+    value: ${{ steps.cut.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - id: cut
+      name: Cut the notes out of the changelog
+      shell: bash
+      env:
+        CHANGELOG: ${{ inputs.changelog }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+      run: |
+        set -euo pipefail
+        version="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+        notes="$RUNNER_TEMP/notes.md"
+        awk -v v="$version" '
+          index($0, "## [" v "] - ") == 1 { inside = 1; next }
+          inside && index($0, "## ") == 1   { exit }
+          inside && /^\[[0-9.]+\]: /        { next }
+          inside                            { print }
+        ' "$CHANGELOG" > "$notes"
+        test -s "$notes"
+        cat "$notes"
+        echo "path=$notes" >> "$GITHUB_OUTPUT"

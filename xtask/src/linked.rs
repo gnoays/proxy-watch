@@ -1,22 +1,8 @@
-//! Narrows `cargo about`'s output to the crates a binding artifact links.
-//!
-//! `cargo about` lists every normal dependency, proc-macros and the crates only they use
-//! (`syn`, `quote`, `proc-macro2`, ...) among them. A proc-macro runs inside the compiler and
-//! leaves none of its own code in the artifact, so it is no more part of what ships than a
-//! build script, which `about.toml` already leaves out. `cargo tree -e normal,no-proc-macro`
-//! names what remains; a license block keeps only the crates in that set, and a block left
-//! with none is dropped. A crate in that set that no block lists stops the notice: an
-//! `about.toml` exclusion or a target `cargo about` resolves differently would otherwise drop
-//! its license without a sound.
-
 use std::collections::HashSet;
 use std::process::Command;
 
 use crate::repo;
 
-/// `(name, version)` of every crate `proxy-watch-<binding>` links on `target`, except those
-/// read from a local path: the workspace's own, which ship under `LICENSE-MIT` and
-/// `LICENSE-APACHE` rather than in the notice.
 pub(crate) fn crates(binding: &str, target: &str) -> Result<HashSet<(String, String)>, String> {
     let mut cargo = Command::new(env!("CARGO"));
     cargo
@@ -52,8 +38,6 @@ pub(crate) fn crates(binding: &str, target: &str) -> Result<HashSet<(String, Str
             let mut words = line.split_whitespace();
             let name = words.next()?;
             let version = words.next()?.strip_prefix('v')?;
-            // `{p}` appends `(<path>)` to a path crate, `(<url>)` to a git one and `(*)` to
-            // a repeat.
             let local = words
                 .next()
                 .is_some_and(|source| source != "(*)" && !source.contains("://"));
@@ -66,10 +50,6 @@ pub(crate) fn crates(binding: &str, target: &str) -> Result<HashSet<(String, Str
     Ok(crates)
 }
 
-/// `notice` (rendered through `about.hbs`) with each block's "Used by" list cut to `linked`.
-/// A "Used by" line that is not `name version`, or a notice left with no block, is an `Err`:
-/// either means `about.hbs` and this parser no longer agree, and every crate would read as
-/// unlinked. So is a crate in `linked` that no block lists.
 pub(crate) fn keep(notice: &str, linked: &HashSet<(String, String)>) -> Result<String, String> {
     let mut unread = None;
     let mut blocks = 0;
@@ -118,9 +98,6 @@ pub(crate) fn keep(notice: &str, linked: &HashSet<(String, String)>) -> Result<S
     Ok(kept)
 }
 
-/// `notice` with the text of each block whose users are all in `texts`, as
-/// `(name, version, text)`, and all map to one text, replaced by that text. A block with any
-/// other user keeps what `cargo about` wrote.
 pub(crate) fn fill(notice: &str, texts: &[(&str, &str, String)]) -> Result<String, String> {
     rewrite(notice, |_, users, text| {
         let found: Vec<Option<&String>> = users
@@ -148,8 +125,6 @@ fn name_version(line: &str) -> Option<(&str, &str)> {
     Some((words.next()?, words.next()?))
 }
 
-/// `notice` with each license block passed through `each(title, users, text)`, which returns
-/// the block's users and text, or `None` to drop the block.
 fn rewrite<'n>(
     notice: &'n str,
     mut each: impl FnMut(&'n str, &[&'n str], &'n str) -> Option<(Vec<&'n str>, String)>,
@@ -158,8 +133,6 @@ fn rewrite<'n>(
     let thin = "-".repeat(80);
     let mut blocks = notice.split(rule.as_str());
     let mut out = blocks.next().unwrap_or_default().to_owned();
-    // A template checked out with CRLF line ends renders no `rule`, and every block would pass
-    // through unfiltered as the header.
     if out.contains("Used by:") {
         return Err(
             "the notice's license blocks did not split; `about.hbs` must have LF line ends".into(),
@@ -248,9 +221,11 @@ mod tests {
     fn keep_refuses_a_user_line_it_cannot_read_and_an_emptied_notice() {
         let linked = HashSet::from([("url".to_owned(), "2.5.8".to_owned())]);
         let unread = block("MIT License (MIT)", &["  url 2.5.8", "  syn"], "t\n");
-        assert!(keep(&unread, &linked).is_err());
+        let error = keep(&unread, &linked).unwrap_err();
+        assert!(error.contains("not `name version`"), "{error}");
         let emptied = block("MIT License (MIT)", &["  url v2.5.8"], "t\n");
-        assert!(keep(&emptied, &linked).is_err());
+        let error = keep(&emptied, &HashSet::new()).unwrap_err();
+        assert!(error.contains("keeps no license block"), "{error}");
     }
 
     #[test]
@@ -278,7 +253,6 @@ mod tests {
         assert_eq!(filled.matches(upstream.as_str()).count(), 1);
         assert_eq!(filled.matches(canonical).count(), 1);
         assert!(filled.contains("  other 1.0.0\n--------"));
-        // Another version of a listed crate is not filled.
         let texts = [
             ("napi", "3.12.0", upstream.clone()),
             ("napi-sys", "3.3.2", upstream),
@@ -291,9 +265,10 @@ mod tests {
         let notice = format!(
             "header{}",
             block("MIT License (MIT)", &["  syn 2.0.1"], "t\n")
-        )
-        .replace('\n', "\r\n");
-        let linked = HashSet::from([("url".to_owned(), "2.5.8".to_owned())]);
-        assert!(keep(&notice, &linked).is_err());
+        );
+        let linked = HashSet::from([("syn".to_owned(), "2.0.1".to_owned())]);
+        assert!(keep(&notice, &linked).is_ok());
+        let error = keep(&notice.replace('\n', "\r\n"), &linked).unwrap_err();
+        assert!(error.contains("did not split"), "{error}");
     }
 }

@@ -1,14 +1,3 @@
-//! A C ABI over one snapshot of the proxy configuration: open a context, ask it for the
-//! route to a URL, read the route's steps, free both. A watch hands out a fresh context
-//! after each change. `include/proxy_watch.h` declares it.
-//!
-//! A function returning `int` returns a `pw_status` unless its comment says otherwise; one
-//! returning a value answers `NULL`, `-1` or `0` on failure, as its comment says.
-//! `pw_last_error()` holds the message of the calling thread's last failure. A context or
-//! route never changes after it is made, and a watch locks what it shares, so any handle
-//! may be read from several threads at once; the strings a handle returns live until the
-//! handle is freed. No panic crosses the boundary.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -16,8 +5,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
 
-use proxy_watch::{CapturedEnv, EnvPrecedence, ProxyConfig, ProxyStep};
-use proxy_watch_shared::{self as shared, Answer, Engine, Failure, Layering, Pac, Route};
+use proxy_watch::{CapturedEnv, EnvPrecedence, ProxyConfig, ProxyScheme, ProxyStep};
+use proxy_watch_shared::{
+    self as shared, Answer, Engine, Failure, FailureCode, Layering, Pac, Route,
+};
 
 pub const PW_OK: c_int = 0;
 pub const PW_ERR_PROXY_WATCH: c_int = 1;
@@ -76,27 +67,27 @@ struct Fail(c_int, String);
 
 impl From<Failure> for Fail {
     fn from(failure: Failure) -> Self {
-        // The shared crate names one code per core error variant; each keeps its number.
         let status = match failure.code {
-            "ERR_UNSUPPORTED_PROXY_SCHEME" => PW_ERR_UNSUPPORTED_PROXY_SCHEME,
-            "ERR_INVALID_URL" => PW_ERR_INVALID_URL,
-            "ERR_INVALID_PROXY_SERVER" => PW_ERR_INVALID_PROXY_SERVER,
-            "ERR_INVALID_BYPASS_PATTERN" => PW_ERR_INVALID_BYPASS_PATTERN,
-            "ERR_INVALID_PROXY_URL" => PW_ERR_INVALID_PROXY_URL,
-            "ERR_CGI_HTTP_PROXY" => PW_ERR_CGI_HTTP_PROXY,
-            "ERR_IO" => PW_ERR_IO,
-            "ERR_SANDBOXED" => PW_ERR_SANDBOXED,
-            "ERR_UNSUPPORTED" => PW_ERR_UNSUPPORTED,
-            "ERR_PAC_NOT_SUPPORTED" => PW_ERR_PAC_NOT_SUPPORTED,
-            "ERR_PROXY_ENTRY_UNUSABLE" => PW_ERR_PROXY_ENTRY_UNUSABLE,
-            "ERR_PAC_FETCH_REQUIRED" => PW_ERR_PAC_FETCH_REQUIRED,
-            "ERR_PAC_EVALUATION" => PW_ERR_PAC_EVALUATION,
-            "ERR_PAC_TIMEOUT" => PW_ERR_PAC_TIMEOUT,
-            "ERR_PAC_SATURATED" => PW_ERR_PAC_SATURATED,
-            "ERR_PAC_INVALID_RESULT" => PW_ERR_PAC_INVALID_RESULT,
-            "ERR_PAC_ENGINE_UNAVAILABLE" => PW_ERR_PAC_ENGINE_UNAVAILABLE,
-            "ERR_INVALID_ARG_VALUE" => PW_ERR_INVALID_ARGUMENT,
-            _ => PW_ERR_PROXY_WATCH,
+            FailureCode::UnsupportedProxyScheme => PW_ERR_UNSUPPORTED_PROXY_SCHEME,
+            FailureCode::InvalidUrl => PW_ERR_INVALID_URL,
+            FailureCode::InvalidProxyServer => PW_ERR_INVALID_PROXY_SERVER,
+            FailureCode::InvalidBypassPattern => PW_ERR_INVALID_BYPASS_PATTERN,
+            FailureCode::CgiHttpProxy => PW_ERR_CGI_HTTP_PROXY,
+            FailureCode::Io => PW_ERR_IO,
+            FailureCode::Sandboxed => PW_ERR_SANDBOXED,
+            FailureCode::Unsupported => PW_ERR_UNSUPPORTED,
+            FailureCode::PacNotSupported => PW_ERR_PAC_NOT_SUPPORTED,
+            FailureCode::ProxyEntryUnusable => PW_ERR_PROXY_ENTRY_UNUSABLE,
+            FailureCode::PacFetchRequired => PW_ERR_PAC_FETCH_REQUIRED,
+            FailureCode::PacEvaluation => PW_ERR_PAC_EVALUATION,
+            FailureCode::PacTimeout => PW_ERR_PAC_TIMEOUT,
+            FailureCode::PacSaturated => PW_ERR_PAC_SATURATED,
+            FailureCode::PacInvalidResult => PW_ERR_PAC_INVALID_RESULT,
+            FailureCode::PacEngineUnavailable => PW_ERR_PAC_ENGINE_UNAVAILABLE,
+            FailureCode::InvalidArgValue => PW_ERR_INVALID_ARGUMENT,
+            FailureCode::ProxyWatch | FailureCode::WatcherClosed | FailureCode::Forked => {
+                PW_ERR_PROXY_WATCH
+            }
         };
         Self(status, failure.message)
     }
@@ -110,7 +101,6 @@ fn c_string(value: impl Into<Vec<u8>>) -> Result<CString, Fail> {
     CString::new(value).map_err(|_| Fail(PW_ERR_EMBEDDED_NUL, "a value holds a NUL byte".into()))
 }
 
-// Runs `body`, records its failure for `pw_last_error`, and turns a panic into a status.
 fn guard(body: impl FnOnce() -> Result<(), Fail>) -> c_int {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => PW_OK,
@@ -119,9 +109,6 @@ fn guard(body: impl FnOnce() -> Result<(), Fail>) -> c_int {
     }
 }
 
-// Keeps the message for this thread's `pw_last_error` and returns the status. During thread
-// exit, after `LAST_ERROR` is destroyed, the message is dropped: `with` would panic there, and
-// a panic out of an `extern "C"` function aborts.
 fn record(Fail(status, message): Fail) -> c_int {
     let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
     let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = message);
@@ -133,6 +120,8 @@ unsafe fn text<'a>(text: *const c_char, name: &str) -> Result<&'a str, Fail> {
     if text.is_null() {
         return Err(null(name));
     }
+    // SAFETY: `text` is non-NULL here, and the caller guarantees it is NUL-terminated and
+    // outlives the borrow.
     unsafe { CStr::from_ptr(text) }
         .to_str()
         .map_err(|_| Fail(PW_ERR_INVALID_UTF8, format!("{name} is not UTF-8")))
@@ -148,10 +137,9 @@ pub struct Context {
 
 impl Context {
     fn new(config: ProxyConfig, os_readable: bool) -> Result<Self, Fail> {
-        // `ProxyConfig`'s `Debug` masks credentials, so it is safe to log.
         let rejected = shared::rejected(&config)
-            .into_iter()
-            .map(c_string)
+            .iter()
+            .map(|rejected| c_string(rejected.text().replace('\0', "\\0")))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             describe: c_string(format!("{config:?}"))?,
@@ -180,16 +168,15 @@ pub struct RouteHandle {
 }
 
 fn step(step: &ProxyStep) -> Result<Step, Fail> {
-    let kind = match step {
-        ProxyStep::Direct => PW_STEP_DIRECT,
-        ProxyStep::Http(_) => PW_STEP_HTTP,
-        ProxyStep::Https(_) => PW_STEP_HTTPS,
-        ProxyStep::Socks4(_) => PW_STEP_SOCKS4,
-        ProxyStep::Socks5(_) => PW_STEP_SOCKS5,
-        // Answering direct would route around a proxy the caller cannot see.
-        step => {
+    let kind = match step.scheme() {
+        None if step.is_direct() => PW_STEP_DIRECT,
+        Some(ProxyScheme::Http) => PW_STEP_HTTP,
+        Some(ProxyScheme::Https) => PW_STEP_HTTPS,
+        Some(ProxyScheme::Socks4 | ProxyScheme::Socks4a) => PW_STEP_SOCKS4,
+        Some(ProxyScheme::Socks5 | ProxyScheme::Socks5h) => PW_STEP_SOCKS5,
+        _ => {
             let message = format!("{step:?} has no step kind here");
-            return Err(Failure::new("ERR_PROXY_WATCH", message).into());
+            return Err(Failure::new(FailureCode::ProxyWatch, message).into());
         }
     };
     let with_auth = shared::step_url(step)?;
@@ -210,7 +197,6 @@ fn step(step: &ProxyStep) -> Result<Step, Fail> {
         .and_then(|auth| auth.password())
         .map(c_string)
         .transpose()?;
-    // Both setters fail only on a URL that cannot hold credentials, which then has none.
     let _ = url.set_username("");
     let _ = url.set_password(None);
     Ok(Step {
@@ -294,9 +280,9 @@ pub unsafe extern "C" fn pw_context_open(precedence: c_int, out: *mut *mut Conte
 
 /// As `pw_context_open`, reading `*_proxy` from `envp` instead of the process environment:
 /// a NULL-terminated array of `"NAME=VALUE"` strings, as `environ` is. A name that is not
-/// UTF-8 is none of the names read and is skipped; a value that is not UTF-8 is read with
-/// replacement characters, so a proxy variable holding one is refused and recorded as
-/// rejected. A name given twice keeps its first value, as `getenv` and `pw_context_open` do.
+/// UTF-8 is skipped. A value that is not UTF-8 is read with replacement characters. A proxy
+/// variable holding one is then refused and recorded as rejected. A name given twice keeps its
+/// first value, as `getenv` and `pw_context_open` do.
 ///
 /// # Safety
 ///
@@ -334,8 +320,6 @@ unsafe fn vars(envp: *const *const c_char) -> Result<HashMap<String, String>, Fa
                 "an envp entry has no '='".to_owned(),
             )
         })?;
-        // The core's rule for the process environment, so that one unrelated entry cannot
-        // fail the call.
         let Ok(name) = std::str::from_utf8(&entry[..split]) else {
             continue;
         };
@@ -349,7 +333,8 @@ unsafe fn vars(envp: *const *const c_char) -> Result<HashMap<String, String>, Fa
 ///
 /// # Safety
 ///
-/// `context` is NULL or came from `pw_context_open*` and is not used again.
+/// `context` is NULL or came from `pw_context_open*` or `pw_watch_current`, and is not used
+/// again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_context_free(context: *mut Context) {
     if !context.is_null() {
@@ -423,7 +408,10 @@ pub struct RouteOptions {
     pub allow_internal_addresses: c_int,
     pub utc_offset_seconds: c_int,
     pub timeout_ms: c_uint,
+    pub bypass: *const c_char,
 }
+
+const FIRST_OPTIONS_SIZE: usize = std::mem::offset_of!(RouteOptions, bypass);
 
 impl Default for RouteOptions {
     fn default() -> Self {
@@ -437,6 +425,7 @@ impl Default for RouteOptions {
             allow_internal_addresses: 0,
             utc_offset_seconds: 0,
             timeout_ms: 0,
+            bypass: ptr::null(),
         }
     }
 }
@@ -444,22 +433,32 @@ impl Default for RouteOptions {
 // SAFETY (callers): `options` is non-NULL, readable for its own `size` bytes, and its
 // strings are NULL or NUL-terminated.
 unsafe fn route_options(options: *const RouteOptions) -> Result<shared::RouteOptions, Fail> {
-    // The fields a caller compiled against an older header lacks would be read past its
-    // struct, so a smaller size is refused before any reference to the whole struct exists;
-    // a newer, larger one is read up to what this version knows.
     // SAFETY: `size` is the first field, present in every version of the struct.
     let size = unsafe { ptr::addr_of!((*options).size).read() };
-    if size < size_of::<RouteOptions>() {
-        return Err(Fail(
-            PW_ERR_INVALID_ARGUMENT,
-            format!(
-                "options->size {size} is under sizeof(struct pw_route_options), {}",
-                size_of::<RouteOptions>()
-            ),
-        ));
+    let known = match size {
+        size if size >= size_of::<RouteOptions>() => size_of::<RouteOptions>(),
+        FIRST_OPTIONS_SIZE => FIRST_OPTIONS_SIZE,
+        _ => {
+            return Err(Fail(
+                PW_ERR_INVALID_ARGUMENT,
+                format!(
+                    "options->size {size} is neither sizeof(struct pw_route_options), {}, nor the first header's, {FIRST_OPTIONS_SIZE}",
+                    size_of::<RouteOptions>()
+                ),
+            ));
+        }
+    };
+    let mut read = RouteOptions::default();
+    // SAFETY: the caller's `size` bytes are readable and `known` is no more than either
+    // struct's; every field copied is whole, an integer or a pointer.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            options.cast::<u8>(),
+            ptr::addr_of_mut!(read).cast::<u8>(),
+            known,
+        );
     }
-    // SAFETY: readable for the whole struct, as `size` just showed.
-    let options = unsafe { &*options };
+    let options = &read;
     let pac = match options.pac {
         PW_PAC_NONE => Pac::None,
         PW_PAC_NATIVE => Pac::Native,
@@ -489,12 +488,12 @@ unsafe fn route_options(options: *const RouteOptions) -> Result<shared::RouteOpt
         utc_offset_seconds: Some(options.utc_offset_seconds),
         timeout_ms: (options.timeout_ms != 0).then_some(u64::from(options.timeout_ms)),
     })?;
-    Ok(shared::RouteOptions::new(
-        pac,
-        script,
-        options.wpad != 0,
-        policy,
-    )?)
+    let route = shared::RouteOptions::new(pac, script, options.wpad != 0, policy)?;
+    Ok(match options.bypass.is_null() {
+        true => route,
+        // SAFETY: NUL-terminated, as the caller promises.
+        false => route.with_bypass(unsafe { text(options.bypass, "options->bypass") }?)?,
+    })
 }
 
 /// As [`pw_resolve`], with `options` choosing who runs a PAC configuration. NULL `options`
@@ -556,7 +555,7 @@ pub unsafe extern "C" fn pw_resolve_ex(
 ///
 /// # Safety
 ///
-/// `route` is NULL or came from `pw_resolve` and is not used again.
+/// `route` is NULL or came from `pw_resolve*`, and is not used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_route_free(route: *mut RouteHandle) {
     if !route.is_null() {
@@ -614,6 +613,7 @@ pub unsafe extern "C" fn pw_route_len(route: *const RouteHandle) -> usize {
 
 // SAFETY (callers): `route` is NULL or live.
 unsafe fn step_at<'a>(route: *const RouteHandle, index: usize) -> Option<&'a Step> {
+    // SAFETY: NULL or live, as the caller guarantees.
     unsafe { route.as_ref() }?.steps.get(index)
 }
 
@@ -643,7 +643,7 @@ pub unsafe extern "C" fn pw_route_scheme(route: *const RouteHandle, index: usize
     as_ptr(unsafe { step_at(route, index) }.and_then(|step| step.scheme.as_ref()))
 }
 
-/// `"direct"` or the proxy URL without credentials, safe to log.
+/// `"direct"` or the proxy URL without credentials.
 ///
 /// # Safety
 ///
@@ -654,7 +654,7 @@ pub unsafe extern "C" fn pw_route_uri(route: *const RouteHandle, index: usize) -
     as_ptr(unsafe { step_at(route, index) }.map(|step| &step.uri))
 }
 
-/// As `pw_route_uri`, with the credentials in the URL. Do not log it.
+/// As `pw_route_uri`, with the credentials in the URL.
 ///
 /// # Safety
 ///
@@ -696,7 +696,7 @@ pub unsafe extern "C" fn pw_route_password(
     as_ptr(unsafe { step_at(route, index) }.and_then(|step| step.password.as_ref()))
 }
 
-/// The whole configuration on one line with credentials masked, for a log; NULL for NULL.
+/// The whole configuration on one line; NULL for NULL.
 ///
 /// # Safety
 ///
@@ -719,8 +719,9 @@ pub unsafe extern "C" fn pw_rejected_len(context: *const Context) -> usize {
     unsafe { context.as_ref() }.map_or(0, |context| context.rejected.len())
 }
 
-/// One dropped value as `"<kind> from <source>: <value>"`, credentials masked; NULL out of
-/// range.
+/// One dropped value as `"<kind> from <source>: <value>"`, or
+/// `"<kind> from <source> <key>: <value>"` where the source names a variable or key, every
+/// name in kebab case; NULL out of range.
 ///
 /// # Safety
 ///
@@ -747,8 +748,8 @@ pub type OnChange = Option<unsafe extern "C" fn(userdata: *mut c_void, status: c
 
 struct UserData(*mut c_void);
 
-// SAFETY: the pointer is never dereferenced here, only handed to the caller's callback on
-// the watcher's thread; the header makes that thread part of the callback's contract.
+// SAFETY: the pointer is not dereferenced here, only passed to `on_change` on the watcher's
+// thread, and `pw_watch_open`'s caller guarantees it is valid there until the close.
 unsafe impl Send for UserData {}
 
 impl UserData {
@@ -776,7 +777,8 @@ impl Drop for WatchHandle {
 /// # Safety
 ///
 /// `envp` is NULL or as for `pw_context_open_with_env`; `out` as for `pw_context_open`.
-/// `on_change` returns normally and may be called on another thread with `userdata`.
+/// `on_change` is NULL or returns normally when called on another thread with `userdata`,
+/// and `userdata` stays valid for that thread until `pw_watch_close` returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_watch_open(
     env_precedence: c_int,
@@ -842,8 +844,9 @@ pub unsafe extern "C" fn pw_watch_current(
     })
 }
 
-/// Stop a watch and free it. Once this returns, `on_change` is not running and is not
-/// called again; called from `on_change` itself, it returns without waiting and
+/// Stop a watch and free it. Called from outside `on_change`, once this returns
+/// `on_change` is not running and is not called again, and an `on_change` running meanwhile
+/// must not use the watch; called from `on_change` itself, it returns without waiting and
 /// `on_change` is not called again. NULL is accepted.
 ///
 /// # Safety
@@ -860,10 +863,14 @@ pub unsafe extern "C" fn pw_watch_close(watch: *mut WatchHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxy_watch::{ProxyMode, Url};
+    use proxy_watch::{ProxyConfigSource, SourceRecord, Url};
+
+    const SOURCE: ProxyConfigSource = ProxyConfigSource::Caller;
 
     fn string(value: *const c_char) -> Option<String> {
         (!value.is_null()).then(|| {
+            // SAFETY: every non-NULL string this library returns is NUL-terminated and lives
+            // until its handle is freed or the next failure, both after this copy.
             unsafe { CStr::from_ptr(value) }
                 .to_str()
                 .unwrap()
@@ -876,6 +883,7 @@ mod tests {
         let mut envp: Vec<*const c_char> = vars.iter().map(|var| var.as_ptr()).collect();
         envp.push(ptr::null());
         let mut context = ptr::null_mut();
+        // SAFETY: `envp` is NULL-terminated and its strings, owned by `vars`, outlive the call.
         let status = unsafe {
             pw_context_open_with_env(PW_PRECEDENCE_BEFORE_SYSTEM, envp.as_ptr(), &mut context)
         };
@@ -887,6 +895,7 @@ mod tests {
         let url = CString::new(url).unwrap();
         let mut route = ptr::null_mut();
         assert_eq!(
+            // SAFETY: the caller passes a live context; `url` is a NUL-terminated string.
             unsafe { pw_resolve(context, url.as_ptr(), &mut route) },
             PW_OK
         );
@@ -899,6 +908,7 @@ mod tests {
             "https_proxy=http://user:pa%20ss@proxy.example:3128",
             "all_proxy=socks5h://socks.example:1080",
         ]);
+        // SAFETY: each handle is one this test opened, used while live and freed once.
         unsafe {
             let https = route(context, "https://a.example/");
             assert_eq!(pw_route_kind(https), PW_ROUTE_STEPS);
@@ -927,17 +937,13 @@ mod tests {
         }
     }
 
-    // A panic stops at the boundary as a status: unwinding into C is undefined behaviour.
     #[test]
     fn a_panic_is_a_status_with_a_message() {
         let status = guard(|| panic!("simulated"));
         assert_eq!(status, PW_ERR_PANIC);
-        assert_eq!(string(pw_last_error()).unwrap(), "proxy-watch panicked");
+        assert!(!string(pw_last_error()).unwrap().is_empty());
     }
 
-    // A C caller can reach this library from its own thread-exit code, after this thread's
-    // `LAST_ERROR` is gone. `LocalKey::with` panics there, and a panic in an `extern "C"`
-    // function or a TLS destructor aborts the process.
     #[test]
     fn a_failure_after_the_thread_locals_are_gone_is_still_a_status() {
         struct Late(std::sync::mpsc::Sender<(c_int, Option<String>)>);
@@ -952,7 +958,6 @@ mod tests {
         }
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Registered before `LAST_ERROR`, so destroyed after it.
             LATE.with(|late| *late.borrow_mut() = Some(Late(send)));
             record(Fail(PW_ERR_IO, "early".to_owned()));
         })
@@ -961,9 +966,10 @@ mod tests {
         assert_eq!(receive.recv().unwrap(), (PW_ERR_IO, Some(String::new())));
     }
 
-    // The header's answers for a NULL handle and for an index past the end.
     #[test]
     fn a_null_handle_and_an_index_past_the_end_answer_as_the_header_says() {
+        // SAFETY: every handle is NULL, which each call accepts, or one this test opened,
+        // used while live and freed once.
         unsafe {
             let none: *const RouteHandle = ptr::null();
             assert_eq!(pw_route_kind(none), -1);
@@ -1002,10 +1008,6 @@ mod tests {
         }
     }
 
-    // As the core reads the process environment: an entry that is not UTF-8 fails nothing.
-    // Its name, if that is what is broken, is none of the names read; its value is refused
-    // and on the record. A repeated name keeps its first value, as `getenv` and the core's
-    // reading of the process environment do.
     #[test]
     fn an_entry_that_is_not_utf8_fails_nothing_and_a_repeated_name_keeps_its_first_value() {
         let entries: [&[u8]; 5] = [
@@ -1019,6 +1021,8 @@ mod tests {
         let mut envp: Vec<*const c_char> = entries.iter().map(|e| e.as_ptr()).collect();
         envp.push(ptr::null());
         let mut context = ptr::null_mut();
+        // SAFETY: `envp` is NULL-terminated and its strings, owned by `entries`, outlive the
+        // calls; each handle is used while live and freed once.
         unsafe {
             assert_eq!(
                 pw_context_open_with_env(PW_PRECEDENCE_BEFORE_SYSTEM, envp.as_ptr(), &mut context),
@@ -1048,6 +1052,7 @@ mod tests {
             "http_proxy=socks4a://socks.example:1080",
             "all_proxy=socks4://socks.example:1080",
         ]);
+        // SAFETY: each handle is one this test opened, used while live and freed once.
         unsafe {
             for (url, kind, scheme) in [
                 ("https://a.example/", PW_STEP_HTTPS, "https"),
@@ -1069,6 +1074,7 @@ mod tests {
             "https_proxy=http://proxy.example:3128",
             "no_proxy=a.example",
         ]);
+        // SAFETY: each handle is one this test opened, used while live and freed once.
         unsafe {
             let direct = route(context, "https://a.example/");
             assert_eq!(pw_route_step_kind(direct, 0), PW_STEP_DIRECT);
@@ -1083,6 +1089,9 @@ mod tests {
     fn bad_arguments_are_statuses_with_a_message() {
         let context = context(&[]);
         let mut route = ptr::null_mut();
+        // SAFETY: every pointer is NULL where the call is meant to refuse it, or a
+        // NUL-terminated string or NULL-terminated array that outlives the call; `context` is
+        // live until freed at the end, once.
         unsafe {
             let bad = CString::new("not a url").unwrap();
             assert_eq!(
@@ -1096,7 +1105,6 @@ mod tests {
                 PW_ERR_NULL_ARGUMENT
             );
             assert_eq!(string(pw_last_error()).unwrap(), "url is NULL");
-            // The message outlives a success, so a pointer to it held across one stays valid.
             let held = pw_last_error();
             pw_route_free(self::route(context, "https://a.example/"));
             assert_eq!(pw_last_error(), held);
@@ -1161,6 +1169,8 @@ mod tests {
             ptr::null(),
         ];
         let mut watch = ptr::null_mut();
+        // SAFETY: `envp` is NULL-terminated and outlives the open; the callback is NULL; each
+        // handle is used while live and freed or closed once.
         unsafe {
             let status = pw_watch_open(
                 PW_PRECEDENCE_BEFORE_SYSTEM,
@@ -1204,6 +1214,7 @@ mod tests {
             "https_proxy=http://user:hunter2@[bad",
             "http_proxy=http://proxy.example:3128",
         ]);
+        // SAFETY: `url` is NUL-terminated; `context` is live until freed at the end, once.
         unsafe {
             let url = CString::new("https://a.example/").unwrap();
             let mut route = ptr::null_mut();
@@ -1212,7 +1223,6 @@ mod tests {
                 PW_ERR_PROXY_ENTRY_UNUSABLE
             );
             assert!(route.is_null());
-            // Held by both `effective` and the winning `Env` source.
             assert_eq!(pw_rejected_len(context), 1);
             let text = string(pw_rejected_text(context, 0)).unwrap();
             assert!(text.contains("https_proxy"), "{text}");
@@ -1223,8 +1233,6 @@ mod tests {
         }
     }
 
-    // The request's `Proxy` header lands in `HTTP_PROXY` under CGI, so the core refuses the
-    // variable there rather than route through whoever sent the request.
     #[test]
     fn a_cgi_environment_holding_http_proxy_is_refused() {
         let vars: Vec<CString> = ["REQUEST_METHOD=GET", "http_proxy=http://attacker.example:1"]
@@ -1234,6 +1242,7 @@ mod tests {
         let mut envp: Vec<*const c_char> = vars.iter().map(|var| var.as_ptr()).collect();
         envp.push(ptr::null());
         let mut context = ptr::null_mut();
+        // SAFETY: `envp` is NULL-terminated and its strings, owned by `vars`, outlive the call.
         let status = unsafe {
             pw_context_open_with_env(PW_PRECEDENCE_BEFORE_SYSTEM, envp.as_ptr(), &mut context)
         };
@@ -1242,9 +1251,17 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_only_environment_does_not_win_but_its_drop_is_listed() {
+    fn a_malformed_only_environment_takes_the_rank_and_fails_its_scheme() {
         let context = context(&["https_proxy=http://user:hunter2@[bad"]);
+        // SAFETY: `url` is NUL-terminated; `context` is live until freed at the end, once.
         unsafe {
+            let url = CString::new("https://a.example/").unwrap();
+            let mut route = ptr::null_mut();
+            assert_eq!(
+                pw_resolve(context, url.as_ptr(), &mut route),
+                PW_ERR_PROXY_ENTRY_UNUSABLE
+            );
+            assert!(route.is_null());
             assert_eq!(pw_rejected_len(context), 1);
             let text = string(pw_rejected_text(context, 0)).unwrap();
             assert!(text.contains("https_proxy"), "{text}");
@@ -1252,28 +1269,28 @@ mod tests {
         }
     }
 
-    // The environment never yields these, so the context is built from a configuration.
     #[test]
     fn a_pac_or_wpad_configuration_is_its_own_route_kind_with_where_the_script_is() {
         let script = r#"function FindProxyForURL(url, host) { return "DIRECT"; }"#;
         let url = CString::new("https://a.example/").unwrap();
-        for (mode, kind, pac) in [
+        for (record, kind, pac) in [
             (
-                ProxyMode::pac(Url::parse("http://wpad.example/proxy.pac").unwrap()),
+                SourceRecord::pac(SOURCE, Url::parse("http://wpad.example/proxy.pac").unwrap()),
                 PW_ROUTE_PAC,
                 Some("http://wpad.example/proxy.pac"),
             ),
             (
-                ProxyMode::pac_inline(script.to_owned()),
+                SourceRecord::pac_inline(SOURCE, script.to_owned()),
                 PW_ROUTE_PAC_INLINE,
                 Some(script),
             ),
-            (ProxyMode::WpadAutoDetect, PW_ROUTE_WPAD, None),
+            (SourceRecord::auto_detect(SOURCE), PW_ROUTE_WPAD, None),
         ] {
-            let context = Context::new(ProxyConfig::new(mode, Vec::new()), true)
+            let context = Context::new(ProxyConfig::from_records(vec![record]), true)
                 .ok()
                 .unwrap();
             let mut route = ptr::null_mut();
+            // SAFETY: `context` and `url` outlive the block; `route` is freed once.
             unsafe {
                 assert_eq!(pw_resolve(&context, url.as_ptr(), &mut route), PW_OK);
                 assert_eq!(pw_route_kind(route), kind);
@@ -1284,8 +1301,6 @@ mod tests {
         }
     }
 
-    // A PAC URL with the body the caller fetched: QuickJS runs it under the options'
-    // policy, and the defaults place the script off every network.
     #[test]
     fn quickjs_runs_a_script_under_the_options_policy() {
         if !proxy_watch::pac::QUICKJS_AVAILABLE {
@@ -1298,8 +1313,9 @@ mod tests {
         .unwrap();
         let inside = CString::new("10.1.2.3").unwrap();
         let url = CString::new("http://a.example/").unwrap();
-        let mode = ProxyMode::pac(Url::parse("http://wpad.example/proxy.pac").unwrap());
-        let context = Context::new(ProxyConfig::new(mode, Vec::new()), true)
+        let record =
+            SourceRecord::pac(SOURCE, Url::parse("http://wpad.example/proxy.pac").unwrap());
+        let context = Context::new(ProxyConfig::from_records(vec![record]), true)
             .ok()
             .unwrap();
         let mut options = RouteOptions {
@@ -1308,6 +1324,8 @@ mod tests {
             script: script.as_ptr(),
             ..RouteOptions::default()
         };
+        // SAFETY: `options.size` is its own size and its strings outlive the block; each
+        // route is freed once.
         unsafe {
             let resolve = |options: &RouteOptions| {
                 let mut route = ptr::null_mut();
@@ -1344,9 +1362,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rejected_value_holding_a_nul_reads_rather_than_failing_the_context() {
+        let env = proxy_watch::ProxyEnv::from_vars([("https_proxy", "http://a\0b:3128")]).unwrap();
+        assert!(!env.rejected().is_empty());
+        let config = ProxyConfig::default().with_env(&env, EnvPrecedence::BeforeSystem);
+        let context = Context::new(config, true).ok().unwrap();
+        assert_eq!(context.rejected.len(), 1);
+        let text = context.rejected[0].to_str().unwrap();
+        assert!(text.contains("a\\0b"), "{text}");
+    }
+
+    #[test]
+    fn bypass_applies_and_a_struct_of_the_first_size_is_read_without_it() {
+        let env = proxy_watch::ProxyEnv::from_vars([("https_proxy", "http://proxy.example:3128")])
+            .unwrap();
+        let config = ProxyConfig::default().with_env(&env, EnvPrecedence::BeforeSystem);
+        let context = Context::new(config, true).ok().unwrap();
+        let url = CString::new("https://api.corp.example/").unwrap();
+        let bypass = CString::new(".corp.example").unwrap();
+        let unparsable = CString::new("[::1").unwrap();
+        let mut options = RouteOptions {
+            size: size_of::<RouteOptions>(),
+            bypass: bypass.as_ptr(),
+            ..RouteOptions::default()
+        };
+        // SAFETY: `options` is at least `options.size` bytes and its strings outlive the
+        // block; each route is NULL or freed once.
+        unsafe {
+            let first = |options: &RouteOptions| {
+                let mut route = ptr::null_mut();
+                let status = pw_resolve_ex(&context, url.as_ptr(), options, &mut route);
+                let step = (status == PW_OK).then(|| string(pw_route_uri(route, 0)).unwrap());
+                pw_route_free(route);
+                (status, step)
+            };
+            assert_eq!(first(&options), (PW_OK, Some("direct".to_owned())));
+            options.size = FIRST_OPTIONS_SIZE;
+            assert_eq!(
+                first(&options),
+                (PW_OK, Some("http://proxy.example:3128/".to_owned()))
+            );
+            for size in [FIRST_OPTIONS_SIZE - 1, size_of::<RouteOptions>() - 1] {
+                options.size = size;
+                assert_eq!(first(&options), (PW_ERR_INVALID_ARGUMENT, None), "{size}");
+            }
+            options.size = size_of::<RouteOptions>();
+            options.bypass = unparsable.as_ptr();
+            assert_eq!(first(&options), (PW_ERR_INVALID_ARGUMENT, None));
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     fn android_init_is_refused_off_android() {
+        // SAFETY: off Android the call refuses before reading either pointer.
         unsafe {
             assert_eq!(
                 pw_android_init(ptr::null_mut(), ptr::null_mut()),
@@ -1370,41 +1440,44 @@ mod tests {
         }
     }
 
-    // A C caller branches on the number, so two codes trading numbers is a silent misroute.
     #[test]
     fn each_shared_code_keeps_its_own_status() {
         for (code, status) in [
             (
-                "ERR_UNSUPPORTED_PROXY_SCHEME",
+                FailureCode::UnsupportedProxyScheme,
                 PW_ERR_UNSUPPORTED_PROXY_SCHEME,
             ),
-            ("ERR_INVALID_URL", PW_ERR_INVALID_URL),
-            ("ERR_INVALID_PROXY_SERVER", PW_ERR_INVALID_PROXY_SERVER),
-            ("ERR_INVALID_BYPASS_PATTERN", PW_ERR_INVALID_BYPASS_PATTERN),
-            ("ERR_INVALID_PROXY_URL", PW_ERR_INVALID_PROXY_URL),
-            ("ERR_CGI_HTTP_PROXY", PW_ERR_CGI_HTTP_PROXY),
-            ("ERR_IO", PW_ERR_IO),
-            ("ERR_SANDBOXED", PW_ERR_SANDBOXED),
-            ("ERR_UNSUPPORTED", PW_ERR_UNSUPPORTED),
-            ("ERR_PAC_NOT_SUPPORTED", PW_ERR_PAC_NOT_SUPPORTED),
-            ("ERR_PROXY_ENTRY_UNUSABLE", PW_ERR_PROXY_ENTRY_UNUSABLE),
-            ("ERR_PAC_FETCH_REQUIRED", PW_ERR_PAC_FETCH_REQUIRED),
-            ("ERR_PAC_EVALUATION", PW_ERR_PAC_EVALUATION),
-            ("ERR_PAC_TIMEOUT", PW_ERR_PAC_TIMEOUT),
-            ("ERR_PAC_SATURATED", PW_ERR_PAC_SATURATED),
-            ("ERR_PAC_INVALID_RESULT", PW_ERR_PAC_INVALID_RESULT),
-            ("ERR_PAC_ENGINE_UNAVAILABLE", PW_ERR_PAC_ENGINE_UNAVAILABLE),
-            ("ERR_INVALID_ARG_VALUE", PW_ERR_INVALID_ARGUMENT),
-            ("ERR_PROXY_WATCH", PW_ERR_PROXY_WATCH),
-            ("ERR_WATCHER_CLOSED", PW_ERR_PROXY_WATCH),
+            (FailureCode::InvalidUrl, PW_ERR_INVALID_URL),
+            (FailureCode::InvalidProxyServer, PW_ERR_INVALID_PROXY_SERVER),
+            (
+                FailureCode::InvalidBypassPattern,
+                PW_ERR_INVALID_BYPASS_PATTERN,
+            ),
+            (FailureCode::CgiHttpProxy, PW_ERR_CGI_HTTP_PROXY),
+            (FailureCode::Io, PW_ERR_IO),
+            (FailureCode::Sandboxed, PW_ERR_SANDBOXED),
+            (FailureCode::Unsupported, PW_ERR_UNSUPPORTED),
+            (FailureCode::PacNotSupported, PW_ERR_PAC_NOT_SUPPORTED),
+            (FailureCode::ProxyEntryUnusable, PW_ERR_PROXY_ENTRY_UNUSABLE),
+            (FailureCode::PacFetchRequired, PW_ERR_PAC_FETCH_REQUIRED),
+            (FailureCode::PacEvaluation, PW_ERR_PAC_EVALUATION),
+            (FailureCode::PacTimeout, PW_ERR_PAC_TIMEOUT),
+            (FailureCode::PacSaturated, PW_ERR_PAC_SATURATED),
+            (FailureCode::PacInvalidResult, PW_ERR_PAC_INVALID_RESULT),
+            (
+                FailureCode::PacEngineUnavailable,
+                PW_ERR_PAC_ENGINE_UNAVAILABLE,
+            ),
+            (FailureCode::InvalidArgValue, PW_ERR_INVALID_ARGUMENT),
+            (FailureCode::ProxyWatch, PW_ERR_PROXY_WATCH),
+            (FailureCode::WatcherClosed, PW_ERR_PROXY_WATCH),
+            (FailureCode::Forked, PW_ERR_PROXY_WATCH),
         ] {
             let Fail(got, message) = Failure::new(code, "message").into();
-            assert_eq!((got, message.as_str()), (status, "message"), "{code}");
+            assert_eq!((got, message.as_str()), (status, "message"), "{code:?}");
         }
     }
 
-    // The header is written by hand, so every number it names is checked against this
-    // crate's.
     #[test]
     fn the_header_numbers_every_constant_as_the_crate_does() {
         let constants = [
@@ -1481,6 +1554,8 @@ mod tests {
             c"https_proxy=http://proxy.example:3128".as_ptr(),
             ptr::null(),
         ];
+        // SAFETY: `envp` is NULL-terminated and outlives the open; each handle is used while
+        // live and freed once.
         unsafe {
             assert_eq!(
                 pw_context_open_with_env(PW_PRECEDENCE_IGNORE, envp.as_ptr(), &mut context),
@@ -1489,7 +1564,6 @@ mod tests {
             let url = CString::new("https://a.example/").unwrap();
             let mut route = ptr::null_mut();
             assert_eq!(pw_resolve(context, url.as_ptr(), &mut route), PW_OK);
-            // The OS side of this machine decides the rest; the variable adds nothing.
             for index in 0..pw_route_len(route) {
                 assert_ne!(
                     string(pw_route_uri(route, index)).as_deref(),

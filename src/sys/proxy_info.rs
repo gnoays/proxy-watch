@@ -1,39 +1,19 @@
-//! Android's `ProxyInfo`, reduced to a pure Rust value.
-//!
-//! `ConnectivityManager.getDefaultProxy()` answers with a `ProxyInfo` or `null`, and the
-//! framework's `Proxy.setHttpProxyConfiguration` turns that into the `http.*` / `https.*`
-//! system properties `java.net.ProxySelector.getDefault()` routes by.
-//! [`mode_from_proxy_info`] reads host, port, exclusion list and PAC URL the way that
-//! selector does, so the whole mapping is a total function of its input and runs under
-//! `cfg(test)` on every target.
-//!
-//! * A PAC URL wins over the host: with one set, `ProxyInfo`'s host is the `localhost` port
-//!   of the framework's own PAC service, not a proxy anyone configured.
-//! * The host serves `http` and `https`, nothing else; `ftp` and `socks` are never set.
-//!   Port 0 is each scheme's default (80 and 443), and any other port outside `1..=65535`
-//!   makes the selector throw, so both schemes are recorded as unusable.
-//! * The exclusion list is matched against the lower-cased destination host: `*x` is any
-//!   host ending in `x`, `x*` any host starting with it, anything else the host itself. Loopback
-//!   is bypassed only through `localhost|127.*|[::1]|0.0.0.0|[::0]`, which the selector adds
-//!   to a non-empty list; an empty list bypasses nothing, `localhost` included, and no list
-//!   ever bypasses link-local.
-
 use std::collections::HashMap;
 
 use url::Url;
 
-use crate::bypass::{BypassDialect, BypassRules, HostPattern};
+use crate::bypass::{BypassDialect, BypassRules};
+use crate::config::ProxyConfigSource;
 use crate::diagnostic::{RejectedValue, RejectionKind, RejectionSource};
 use crate::endpoint::{ProxyEndpoint, ProxyEntry, Scheme, parse_host};
 use crate::error::Error;
-use crate::mode::ProxyMode;
 #[cfg(feature = "pac-android-native")]
 use crate::resolve::ProxyStep;
+use crate::settings::{ManualProxy, SourceRecord};
 
 /// The exclusions `DefaultProxySelector` appends to every non-empty list.
 const DEFAULT_EXCLUSIONS: [&str; 5] = ["localhost", "127.*", "[::1]", "0.0.0.0", "[::0]"];
 
-/// The fields of one `ProxyInfo`, as its getters return them.
 pub(crate) struct ProxyInfo {
     pub(crate) host: Option<String>,
     pub(crate) port: i32,
@@ -42,17 +22,39 @@ pub(crate) struct ProxyInfo {
     pub(crate) pac_url: Option<String>,
 }
 
-/// Map `getDefaultProxy()`'s answer, `None` for `null`, onto a [`ProxyMode`].
-pub(crate) fn mode_from_proxy_info(info: Option<&ProxyInfo>) -> Result<ProxyMode, Error> {
+/// Map `getDefaultProxy()`'s answer, `None` for `null`, onto the
+/// [`ProxyConfigSource::ConnectivityManager`] record.
+pub(crate) fn record_from_proxy_info(info: Option<&ProxyInfo>) -> Result<SourceRecord, Error> {
+    const SOURCE: ProxyConfigSource = ProxyConfigSource::ConnectivityManager;
     let Some(info) = info else {
-        return Ok(ProxyMode::Direct);
+        return Ok(SourceRecord::direct(SOURCE));
     };
     if let Some(url) = info.pac_url.as_deref().filter(|url| !url.is_empty()) {
-        let parsed = Url::parse(url).map_err(|source| Error::invalid_proxy_url(url, source))?;
-        return Ok(ProxyMode::pac(parsed));
+        return Ok(match Url::parse(url) {
+            Ok(parsed) => SourceRecord::pac(SOURCE, parsed),
+            #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
+            Err(source) => {
+                crate::trace::warning!(
+                    error = %source,
+                    "ProxyInfo PAC URL does not parse; every request fails to resolve"
+                );
+                SourceRecord::unusable_script(
+                    SOURCE,
+                    RejectedValue::new(
+                        RejectionKind::InvalidProxyEndpoint,
+                        RejectionSource::ProxyInfo("pacFileUrl".to_owned()),
+                        url,
+                    ),
+                )
+            }
+        });
     }
+    Ok(host_record(SOURCE, info))
+}
+
+fn host_record(source: ProxyConfigSource, info: &ProxyInfo) -> SourceRecord {
     let Some(host) = info.host.as_deref().filter(|host| !host.is_empty()) else {
-        return Ok(ProxyMode::Direct);
+        return SourceRecord::direct(source);
     };
 
     let mut per_scheme = HashMap::new();
@@ -72,10 +74,13 @@ pub(crate) fn mode_from_proxy_info(info: Option<&ProxyInfo>) -> Result<ProxyMode
             ),
         }
     }
-    Ok(ProxyMode::manual(per_scheme, bypass(&info.exclusions)).with_rejected(rejected))
+    SourceRecord::manual(
+        source,
+        ManualProxy::new(per_scheme, bypass(&info.exclusions)),
+    )
+    .with_rejected(rejected)
 }
 
-// The field that failed and its text, for the rejection record.
 fn endpoint(host: &str, port: i32, default_port: u16) -> Result<ProxyEndpoint, (&str, String)> {
     let port = match port {
         0 => default_port,
@@ -86,66 +91,25 @@ fn endpoint(host: &str, port: i32, default_port: u16) -> Result<ProxyEndpoint, (
 }
 
 fn bypass(exclusions: &[String]) -> BypassRules {
-    let mut rules = BypassRules::new();
-    rules.push_pattern(HostPattern::SubtractImplicit);
-    // The selector compares the host string, so `localhost.` misses a `localhost` entry
-    // and `[::ffff:10.0.0.1]` misses a `10.0.0.1` one.
-    rules.strip_trailing_dot = false;
-    rules.ipv4_mapped_as_ipv4 = false;
-    // The framework hands the selector the list joined with `,`, and `"".split(",")` in
-    // `ProxyInfo` yields `[""]`: the selector sees an empty string and adds no defaults.
+    let mut rules = BypassRules::for_dialect(BypassDialect::Android);
     let defaults = if exclusions.join(",").is_empty() {
         &[][..]
     } else {
         &DEFAULT_EXCLUSIONS[..]
     };
-    // The same join feeds the selector, which then turns each `,` into `|` and splits on
-    // `|`, so an element holding either is several hosts there. Split it the same way here,
-    // or `a.example,b.example` becomes one rule no host matches. An empty piece needs no
-    // filter: it parses to no rule, as the empty alternative there matches no host.
     let entries = exclusions
         .iter()
         .flat_map(|element| element.split([',', '|']))
         .chain(defaults.iter().copied());
     for entry in entries {
-        let source = || RejectionSource::ProxyInfo("exclusionList".to_owned());
-        if matches_no_host(entry) {
-            rules.rejected.push(RejectedValue::new(
-                RejectionKind::InvalidBypassPattern,
-                source(),
-                entry,
-            ));
-        } else {
-            // Limitation: the rule compares host values where the selector compares strings,
-            // so `127.000.000.001` or `LOCALHOST` meet a rule here that they miss there.
-            // Exact only if the destination is spelled the way the selector sees it.
-            rules.push_entry_from(entry, BypassDialect::Windows, source());
-        }
+        rules.push_entry_from(
+            entry,
+            BypassDialect::Android.rules(),
+            RejectionSource::ProxyInfo("exclusionList".to_owned()),
+        );
     }
     rules.dedup_patterns();
     rules
-}
-
-// The selector reads a `*` only at one end and a `:` nowhere outside an address in
-// brackets, so an entry with either anywhere else is a literal no host can equal. The
-// Windows dialect would read `*a*` as a glob and `host:80` as a port restriction, a live
-// rule the selector does not have. A leading `<` is the same: the selector quotes
-// `<local>` and `<-loopback>` as literals, where the Windows dialect would read the first
-// as "every name without a dot" and bypass hosts the selector sends to the proxy. So is
-// whitespace: the selector trims nothing, so ` a.example` equals no host, where the Windows
-// dialect trims it into a live rule for `a.example`.
-fn matches_no_host(entry: &str) -> bool {
-    if entry.starts_with('<') || entry.contains(char::is_whitespace) {
-        return true;
-    }
-    let inner = entry.strip_prefix('*').unwrap_or(entry);
-    let inner = if inner.len() == entry.len() {
-        inner.strip_suffix('*').unwrap_or(inner)
-    } else {
-        inner
-    };
-    let bracketed = entry.starts_with('[') && entry.ends_with(']');
-    inner.contains('*') || (entry.contains(':') && !bracketed)
 }
 
 /// One `java.net.Proxy` from `ProxySelector.select(uri)`: its `type().name()`, and the
@@ -157,11 +121,11 @@ pub(crate) struct SelectedProxy {
     pub(crate) port: i32,
 }
 
-/// `url` as text `java.net.URI.create` accepts. `Url` leaves `|`, `^`, `[` and `]` raw in
-/// a path, and those and `{`, `}`, `` ` `` and `\` raw in a query; `URI` rejects them there,
-/// so they are percent-encoded. So is a `%` that does not start an escape (`100%`, `%zz`):
-/// `Url` keeps one as written, and `URI` throws on it. The authority keeps an IPv6 host's
-/// brackets.
+/// `url` as text that `java.net.URI.create` accepts. `Url` leaves `|`, `^`, `[` and `]` raw
+/// in a path, and those plus `{`, `}`, `` ` `` and `\` raw in a query. `URI` rejects them
+/// there, so they are percent-encoded. A `%` that does not start an escape (`100%`, `%zz`)
+/// is encoded too: `Url` keeps it as written, and `URI` throws on it. The authority keeps an
+/// IPv6 host's brackets.
 #[cfg(feature = "pac-android-native")]
 pub(crate) fn java_uri_text(url: &Url) -> String {
     let (authority, rest) = url
@@ -188,11 +152,11 @@ pub(crate) fn java_uri_text(url: &Url) -> String {
 /// Map `ProxySelector.select`'s list, in order, onto [`ProxyStep`]s. Repeats collapse and
 /// the chain keeps its first 64 steps, as a PAC result's does.
 ///
-/// `SOCKS` becomes [`ProxyStep::Socks5`]: the `Proxy` does not say which version, and the
-/// `java.net` SOCKS client opens with version 5.
+/// `SOCKS` becomes [`ProxyScheme::Socks5h`](crate::ProxyScheme::Socks5h). The `Proxy` does not say
+/// which version; the `java.net` SOCKS client opens with version 5, and OkHttp's
+/// `RouteSelector` passes it the destination unresolved, so the proxy resolves the name.
 #[cfg(feature = "pac-android-native")]
 pub(crate) fn steps_from_selected(selected: &[SelectedProxy]) -> Result<Vec<ProxyStep>, Error> {
-    // An element no client could use is skipped; only an answer with nothing usable fails.
     let mut chain = crate::pac::result::Chain::new();
     let mut first_error = None;
     for result in selected.iter().map(|proxy| {
@@ -204,15 +168,20 @@ pub(crate) fn steps_from_selected(selected: &[SelectedProxy]) -> Result<Vec<Prox
                 _ => Err(Error::pac_invalid_result(format!(
                     "{} {}:{}",
                     proxy.kind,
-                    proxy.host.as_deref().unwrap_or("null"),
+                    proxy
+                        .host
+                        .as_deref()
+                        .map_or_else(|| "null".to_owned(), crate::util::redact_offending_token),
                     proxy.port
                 ))),
             }
         };
         match proxy.kind.as_str() {
             "DIRECT" => Ok(ProxyStep::Direct),
-            "HTTP" => endpoint().map(ProxyStep::Http),
-            "SOCKS" => endpoint().map(ProxyStep::Socks5),
+            "HTTP" => endpoint().map(ProxyStep::Proxy),
+            "SOCKS" => endpoint().map(|endpoint| {
+                ProxyStep::Proxy(endpoint.with_scheme(crate::ProxyScheme::Socks5h))
+            }),
             other => Err(Error::pac_invalid_result(other)),
         }
     }) {
@@ -237,6 +206,11 @@ pub(crate) fn steps_from_selected(selected: &[SelectedProxy]) -> Result<Vec<Prox
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{Effective, PacSource};
+
+    fn read(info: Option<&ProxyInfo>) -> SourceRecord {
+        record_from_proxy_info(info).unwrap()
+    }
 
     #[cfg(feature = "pac-android-native")]
     #[test]
@@ -251,10 +225,30 @@ mod tests {
             "http://h.corp/?a=%7Bb%7D&c=%60d%7Ce%5Ef%5Cg"
         );
         assert_eq!(text("http://[::1]:8080/p%7C?q"), "http://[::1]:8080/p%7C?q");
-        // A `%` that starts no escape is one `URI` throws on; an escape is left alone.
         assert_eq!(text("http://h.corp/100%"), "http://h.corp/100%25");
         assert_eq!(text("http://h.corp/%zz?q=%4"), "http://h.corp/%25zz?q=%254");
         assert_eq!(text("http://h.corp/%41%2f"), "http://h.corp/%41%2f");
+    }
+
+    #[cfg(feature = "pac-android-native")]
+    #[test]
+    fn a_credential_in_a_rejected_selector_host_is_not_shown() {
+        for host in [
+            "alice%3Amy pass@proxy.example",
+            "secret-token@proxy.example",
+        ] {
+            let error = steps_from_selected(&[SelectedProxy {
+                kind: "HTTP".to_owned(),
+                host: Some(host.to_owned()),
+                port: 8080,
+            }])
+            .unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(
+                !shown.contains("alice") && !shown.contains("pass") && !shown.contains("secret"),
+                "{shown}"
+            );
+        }
     }
 
     #[cfg(feature = "pac-android-native")]
@@ -274,8 +268,8 @@ mod tests {
             ])
             .unwrap(),
             [
-                ProxyStep::Http(endpoint("proxy.example")),
-                ProxyStep::Socks5(endpoint("2001:db8::1")),
+                ProxyStep::Proxy(endpoint("proxy.example")),
+                ProxyStep::Proxy(endpoint("2001:db8::1").with_scheme(crate::ProxyScheme::Socks5h)),
                 ProxyStep::Direct,
             ]
         );
@@ -291,12 +285,10 @@ mod tests {
                 Err(Error::PacInvalidResult { .. })
             ));
         }
-        // An unusable element beside a usable one is skipped, not the whole answer.
         assert_eq!(
             steps_from_selected(&[proxy("HTTP", None, 1080), proxy("DIRECT", None, 0)]).unwrap(),
             [ProxyStep::Direct]
         );
-        // Repeats collapse against the whole chain, as in a PAC result.
         assert_eq!(
             steps_from_selected(&[
                 proxy("HTTP", Some("proxy.example"), 1080),
@@ -305,7 +297,7 @@ mod tests {
             ])
             .unwrap(),
             [
-                ProxyStep::Http(endpoint("proxy.example")),
+                ProxyStep::Proxy(endpoint("proxy.example")),
                 ProxyStep::Direct
             ]
         );
@@ -328,12 +320,15 @@ mod tests {
     }
 
     fn manual(info: &ProxyInfo) -> (HashMap<Scheme, ProxyEntry>, BypassRules) {
-        match mode_from_proxy_info(Some(info)).unwrap() {
-            ProxyMode::Manual {
-                per_scheme, bypass, ..
-            } => (per_scheme, bypass),
-            other => panic!("expected Manual, got {other:?}"),
-        }
+        let record = read(Some(info));
+        let manual = record.effective().manual().cloned();
+        let Some(ManualProxy {
+            per_scheme, bypass, ..
+        }) = manual
+        else {
+            panic!("expected static proxies, got {record:?}");
+        };
+        (per_scheme, bypass)
     }
 
     fn bypassed(rules: &BypassRules, host: &str) -> bool {
@@ -342,10 +337,10 @@ mod tests {
 
     #[test]
     fn null_and_hostless_are_direct() {
-        assert_eq!(mode_from_proxy_info(None).unwrap(), ProxyMode::Direct);
+        assert_eq!(read(None).effective(), Effective::Direct);
         assert_eq!(
-            mode_from_proxy_info(Some(&info("", 8080, &[]))).unwrap(),
-            ProxyMode::Direct
+            read(Some(&info("", 8080, &[]))).effective(),
+            Effective::Direct
         );
     }
 
@@ -354,19 +349,26 @@ mod tests {
         let mut pac = info("localhost", 34567, &[]);
         pac.pac_url = Some("http://wpad.example/proxy.pac".to_owned());
         assert_eq!(
-            mode_from_proxy_info(Some(&pac)).unwrap(),
-            ProxyMode::pac(Url::parse("http://wpad.example/proxy.pac").unwrap())
+            read(Some(&pac)).settings.pac,
+            Some(PacSource::Url(
+                Url::parse("http://wpad.example/proxy.pac").unwrap()
+            ))
         );
         pac.pac_url = Some(String::new());
-        assert!(matches!(
-            mode_from_proxy_info(Some(&pac)).unwrap(),
-            ProxyMode::Manual { .. }
-        ));
+        assert!(matches!(read(Some(&pac)).effective(), Effective::Manual(_)));
         pac.pac_url = Some("not a url".to_owned());
-        assert!(matches!(
-            mode_from_proxy_info(Some(&pac)),
-            Err(Error::InvalidProxyUrl { .. })
-        ));
+        let record = record_from_proxy_info(Some(&pac)).unwrap();
+        assert!(
+            matches!(record.settings.pac, Some(PacSource::Unusable(_))),
+            "{record:?}"
+        );
+        let rejected = record.rejected();
+        assert_eq!(rejected[0].kind(), RejectionKind::InvalidProxyEndpoint);
+        assert_eq!(rejected[0].affected_scheme(), None);
+        assert_eq!(
+            rejected[0].source(),
+            &RejectionSource::ProxyInfo("pacFileUrl".to_owned())
+        );
     }
 
     #[test]
@@ -388,14 +390,12 @@ mod tests {
 
     #[test]
     fn an_out_of_range_port_makes_both_schemes_unusable() {
-        let mode = mode_from_proxy_info(Some(&info("proxy.example", -1, &[]))).unwrap();
-        let rejected = mode.rejected().unwrap();
+        let record = read(Some(&info("proxy.example", -1, &[])));
+        let rejected = record.rejected();
         assert_eq!(rejected.len(), 2);
         assert!(rejected.iter().all(|r| r.redacted_input() == "-1"
             && r.source() == &RejectionSource::ProxyInfo("port".to_owned())));
-        let ProxyMode::Manual { per_scheme, .. } = mode else {
-            unreachable!()
-        };
+        let per_scheme = &record.settings.manual.as_ref().unwrap().per_scheme;
         assert!(matches!(
             per_scheme[&Scheme::Https],
             ProxyEntry::Unusable(_)
@@ -404,17 +404,19 @@ mod tests {
 
     #[test]
     fn an_empty_list_bypasses_nothing_not_even_localhost() {
-        // `[""]` is what `new ProxyInfo(host, port, "")` returns from `getExclusionList()`.
         for list in [&[][..], &[""][..]] {
             let (_, rules) = manual(&info("proxy.example", 8080, list));
             assert!(!bypassed(&rules, "localhost"), "{list:?}");
             assert!(!bypassed(&rules, "127.0.0.1"), "{list:?}");
             assert!(!bypassed(&rules, "169.254.1.1"), "{list:?}");
+            assert!(!bypassed(&rules, "[::ffff:127.0.0.1]"), "{list:?}");
+            assert!(!bypassed(&rules, "localhost."), "{list:?}");
             assert!(rules.rejected.is_empty(), "{list:?}");
+            assert_eq!(rules.implicit, crate::ImplicitBypass::Empty, "{list:?}");
+            assert!(rules.patterns.is_empty(), "{list:?}");
+            assert!(!rules.bypass_loopback(), "{list:?}");
         }
     }
-    // The selector compares host strings, so neither a trailing dot nor the IPv4-mapped
-    // spelling reaches an entry written without it.
     #[test]
     fn the_selector_compares_the_host_as_written() {
         let (_, rules) = manual(&info("proxy.example", 8080, &["intra.example", "10.0.0.1"]));
@@ -469,8 +471,8 @@ mod tests {
 
     #[test]
     fn a_host_no_client_can_use_is_rejected_for_both_schemes() {
-        let mode = mode_from_proxy_info(Some(&info("bad host", 8080, &[]))).unwrap();
-        let rejected = mode.rejected().unwrap();
+        let record = read(Some(&info("bad host", 8080, &[])));
+        let rejected = record.rejected();
         let mut schemes: Vec<_> = rejected.iter().map(|r| r.affected_scheme()).collect();
         schemes.sort_by_key(|scheme| format!("{scheme:?}"));
         assert_eq!(schemes, [Some(Scheme::Http), Some(Scheme::Https)]);
@@ -481,8 +483,6 @@ mod tests {
         }
     }
 
-    // Refused by this module's own check or by the Windows dialect's, an entry names the same
-    // source, and it is quoted as it came, spaces included.
     #[test]
     fn every_refused_entry_names_the_exclusion_list() {
         let (_, rules) = manual(&info(

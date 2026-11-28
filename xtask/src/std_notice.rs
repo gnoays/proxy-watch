@@ -1,26 +1,6 @@
-//! The Rust standard library's part of a binding artifact's third-party notice.
-//!
-//! Every artifact links `std`, `core`, `alloc` and the crates they depend on, and `cargo about`
-//! sees none of them: they are not in the Cargo graph. This section names them for one target
-//! and carries their license texts, from three places in the toolchain that builds the
-//! artifact, so the notice and the binary come from the same release:
-//!
-//! - `lib/rustlib/<target>/lib/*.rlib`: which crates the standard library has on that target.
-//!   Windows has no `addr2line`, `object` or `miniz_oxide`, for one.
-//! - `lib/rustlib/src/rust/library` (the `rust-src` component): the vendored crates' own
-//!   license files and `compiler-builtins`' license, which `COPYRIGHT-library.html` leaves out,
-//!   and the notices written into in-tree sources taken from other projects.
-//! - `share/doc/rust/COPYRIGHT-library.html` and `share/doc/rust/licenses/`: the in-tree
-//!   files' copyright holders and the texts of their licenses.
-//!
-//! An update that moves any of these fails the rendering instead of shipping a notice that
-//! skips a crate.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Sysroot rlibs that a `cdylib` or `staticlib` does not link: the test harness, the compiler's
-/// proc-macro bridge, their dependencies, the profiler runtime, and the workspace shims.
 const NOT_LINKED: [&str; 6] = [
     "getopts",
     "proc_macro",
@@ -30,7 +10,6 @@ const NOT_LINKED: [&str; 6] = [
     "test",
 ];
 
-/// The section for `target`, to be appended after the `cargo about` output.
 pub(crate) fn render(target: &str) -> Result<String, String> {
     let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?);
     let lib = sysroot.join("lib/rustlib").join(target).join("lib");
@@ -86,15 +65,12 @@ pub(crate) fn render(target: &str) -> Result<String, String> {
         rustc(&["-V"])?,
         in_tree.join(", ")
     );
-    // The release ships one text per license id, as an SPDX template whose copyright line is a
-    // placeholder. It is quoted as shipped: the listing above says which holder goes with which
-    // file, and filling the template per id would put each holder under every license of the
-    // files it shares an id with.
     let mut ids: Vec<String> = Vec::new();
     for entry in &entries {
         out.push_str(&format!(
             "\n  {}\n    License: {}\n",
-            entry.path, entry.license
+            entry.paths.join("\n  "),
+            entry.license
         ));
         for holder in &entry.copyright {
             out.push_str(&format!("    Copyright: {holder}\n"));
@@ -117,9 +93,6 @@ pub(crate) fn render(target: &str) -> Result<String, String> {
         ));
     }
 
-    // `compiler_builtins` is in-tree but carries licenses of its own: MIT for its Rust code,
-    // Apache-2.0 WITH LLVM-exception for what derives from LLVM's compiler-rt, and MIT for the
-    // `libm` it contains, whose license file also names musl's copyright holders.
     if in_tree.contains(&"compiler_builtins") {
         for (file, title) in [
             (
@@ -168,8 +141,6 @@ pub(crate) fn render(target: &str) -> Result<String, String> {
                 read(&extra)?
             ));
         }
-        // adler2's MIT file names no holder; its `LICENSE-0BSD` does. A crate whose files name
-        // none at all needs a decision about where its notice comes from.
         if !has_copyright_line(&section) {
             return Err(format!(
                 "{name} {version}: no copyright line in its license files"
@@ -180,8 +151,6 @@ pub(crate) fn render(target: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// The compiler binary of the sysroot this notice quotes. A build given it as `RUSTC` is built
-/// by the release the notice names, whatever `CARGO_BUILD_RUSTC` or `build.rustc` would pick.
 pub(crate) fn rustc_binary() -> Result<PathBuf, String> {
     let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?);
     let binary = sysroot
@@ -193,8 +162,6 @@ pub(crate) fn rustc_binary() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-/// What `rustc` (or `$RUSTC`) prints for `args`. The sysroot and the version come from the
-/// same compiler, so the notice names the release whose files it quotes.
 fn rustc(args: &[&str]) -> Result<String, String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let output = Command::new(&rustc)
@@ -211,9 +178,6 @@ fn rustc(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The crates the standard library builds from its own tree. A linked crate outside this list
-/// and outside `library/vendor` has no license text here, so it stops the rendering: either
-/// the vendored layout moved or the library gained an in-tree crate that needs a decision.
 const IN_TREE: [&str; 9] = [
     "alloc",
     "compiler_builtins",
@@ -247,8 +211,6 @@ fn check_in_tree(in_tree: &[&str], vendor: &Path) -> Result<(), String> {
     ))
 }
 
-/// The crate names of the rlibs in `lib`, minus [`NOT_LINKED`] and the `rustc-std-workspace-*`
-/// shims, which hold no code.
 fn linked_crates(lib: &Path) -> Result<Vec<String>, String> {
     let mut crates = Vec::new();
     for entry in std::fs::read_dir(lib).map_err(|e| format!("{}: {e}", lib.display()))? {
@@ -276,8 +238,6 @@ fn linked_crates(lib: &Path) -> Result<Vec<String>, String> {
     Ok(crates)
 }
 
-/// `vendor/<name>-<version>` with its crate name and version, for either the `-` or the `_`
-/// spelling of `name`; `None` for an in-tree crate.
 fn vendored_dir(vendor: &Path, name: &str) -> Result<Option<(PathBuf, String, String)>, String> {
     let spellings = [name.to_owned(), name.replace('_', "-")];
     let mut found = Vec::new();
@@ -304,18 +264,11 @@ fn vendored_dir(vendor: &Path, name: &str) -> Result<Option<(PathBuf, String, St
     }
 }
 
-/// Whether `text` has a line that starts with `Copyright`: a holder's notice, as opposed to the
-/// license body's "the above copyright notice" and "COPYRIGHT HOLDERS".
 fn has_copyright_line(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim_start().starts_with("Copyright"))
 }
 
-/// The files of a vendored crate that carry notices beyond its MIT text: those whose name
-/// contains `copyright`, `licence`, `license`, `author` or `notice` in any case, and everything
-/// under a directory so named. The rule is the one the Rust release's own copyright listing
-/// uses. Apache-named files stay out: the crate is taken under MIT, and Apache's `NOTICE`
-/// duty follows its own terms.
 fn extra_notices(dir: &Path, mit: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     collect_notices(dir, false, mit, &mut files)?;
@@ -361,13 +314,29 @@ fn manifest_license(manifest: &Path) -> Result<String, String> {
 }
 
 struct Entry {
-    path: String,
+    paths: Vec<String>,
     license: String,
     copyright: Vec<String>,
 }
 
-/// The "In-tree files" section of `COPYRIGHT-library.html`: one entry per file or directory,
-/// in the order the release lists them.
+fn codes(line: &str) -> Vec<String> {
+    line.split("<code>")
+        .skip(1)
+        .map(|rest| unescape(rest.split("</code>").next().unwrap_or(rest)))
+        .collect()
+}
+
+fn joined(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        None | Some(".") => name.to_owned(),
+        Some(parent) => format!("{parent}/{name}"),
+    }
+}
+
+/// A child's name is relative to the directory it is an exception of, and a group lists its
+/// names on the lines after the label. The release keeps a group whose members all lie outside
+/// `library/` with no names left; such a group covers no file of the standard library and is
+/// left out, as is a directory that carries no license of its own and only holds exceptions.
 fn in_tree_entries(html: &str) -> Result<Vec<Entry>, String> {
     let start = html
         .find("id=\"in-tree-files\"")
@@ -376,24 +345,72 @@ fn in_tree_entries(html: &str) -> Result<Vec<Entry>, String> {
         .find("id=\"out-of-tree-dependencies\"")
         .map_or(html.len(), |end| start + end);
     let mut entries: Vec<Entry> = Vec::new();
+    let mut depth = 0usize;
+    let mut parent_of_some: Vec<bool> = Vec::new();
+    let mut parents: Vec<(usize, String, usize)> = Vec::new();
+    let mut group: Option<Vec<String>> = None;
+    let mut taking = false;
+    let mut push = |entries: &mut Vec<Entry>, parents: &[(usize, String, usize)], paths| {
+        if let Some((_, _, index)) = parents.last() {
+            parent_of_some[*index] = true;
+        }
+        parent_of_some.push(false);
+        entries.push(Entry {
+            paths,
+            license: String::new(),
+            copyright: Vec::new(),
+        });
+    };
     for line in html[start..end].lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("<b>File/Directory:</b> <code>") {
-            let path = rest.split("</code>").next().unwrap_or(rest);
-            entries.push(Entry {
-                path: unescape(path),
-                license: String::new(),
-                copyright: Vec::new(),
-            });
+        if line.starts_with("<div") {
+            depth += 1;
+        } else if line == "</div>" {
+            depth = depth
+                .checked_sub(1)
+                .ok_or("COPYRIGHT-library.html: an unbalanced </div>")?;
+        } else if let Some(names) = &mut group {
+            if line == "</p>" {
+                let parent = parents.last().map(|(_, path, _)| path.as_str());
+                let paths: Vec<String> = names.iter().map(|name| joined(parent, name)).collect();
+                group = None;
+                taking = !paths.is_empty();
+                if taking {
+                    push(&mut entries, &parents, paths);
+                }
+            } else {
+                names.extend(codes(line));
+            }
+        } else if let Some(rest) = line.strip_prefix("<b>File/Directory:</b>") {
+            while parents.last().is_some_and(|(at, _, _)| *at >= depth) {
+                parents.pop();
+            }
+            match codes(rest).as_slice() {
+                [] => group = Some(Vec::new()),
+                [name] => {
+                    let parent = parents.last().map(|(_, path, _)| path.as_str());
+                    let path = joined(parent, name);
+                    push(&mut entries, &parents, vec![path.clone()]);
+                    parents.push((depth, path, entries.len() - 1));
+                    taking = true;
+                }
+                _ => group = Some(codes(rest)),
+            }
         } else if let Some(rest) = line.strip_prefix("<p><b>License:</b> ") {
+            if !taking {
+                continue;
+            }
             let entry = entries.last_mut().ok_or("License before File/Directory")?;
             if !entry.license.is_empty() {
                 return Err(format!(
                     "COPYRIGHT-library.html: {} has two licenses",
-                    entry.path
+                    entry.paths.join(", ")
                 ));
             }
             entry.license = unescape(rest.trim_end_matches("</p>"));
         } else if let Some(rest) = line.strip_prefix("<p><b>Copyright:</b> ") {
+            if !taking {
+                continue;
+            }
             let entry = entries
                 .last_mut()
                 .ok_or("Copyright before File/Directory")?;
@@ -402,14 +419,18 @@ fn in_tree_entries(html: &str) -> Result<Vec<Entry>, String> {
                 .push(unescape(rest.trim_end_matches("</p>")));
         }
     }
-    if entries.is_empty() || entries.iter().any(|e| e.license.is_empty()) {
+    if entries.is_empty()
+        || entries
+            .iter()
+            .zip(&parent_of_some)
+            .any(|(e, &parent)| e.license.is_empty() && !parent)
+    {
         return Err("COPYRIGHT-library.html: the in-tree-files section did not parse".into());
     }
+    entries.retain(|e| !e.license.is_empty());
     Ok(entries)
 }
 
-/// The licenses whose texts an SPDX expression obliges: every `AND` term, and from each `OR`
-/// group the MIT arm when there is one, else the first.
 fn chosen(expression: &str) -> Vec<String> {
     expression
         .split(" AND ")
@@ -424,18 +445,12 @@ fn chosen(expression: &str) -> Vec<String> {
         .collect()
 }
 
-/// The in-tree files, under `library/`, whose sources carry a copyright notice of their own:
-/// code taken from crossbeam-channel, Fuchsia's libsync and rust-memchr. A file joining or
-/// leaving this set stops the rendering, so a new notice is read before it ships.
 const SOURCE_NOTICES: [&str; 3] = [
     "core/src/slice/memchr.rs",
     "std/src/sync/mpmc/mod.rs",
     "std/src/sys/sync/mutex/fuchsia.rs",
 ];
 
-/// Each notice in the sources of the in-tree crates other than `compiler_builtins`, whose
-/// license files are quoted whole: `(path under library/, the comment block holding a line
-/// that starts with Copyright, with its comment markers removed)`.
 fn source_notices(library: &Path, in_tree: &[&str]) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
     for name in in_tree.iter().filter(|name| **name != "compiler_builtins") {
@@ -477,7 +492,6 @@ fn source_notices(library: &Path, in_tree: &[&str]) -> Result<Vec<(String, Strin
     Ok(notices)
 }
 
-/// The line comment marker `line` starts with, longest first.
 fn comment_prefix(line: &str) -> Option<&'static str> {
     let line = line.trim_start();
     ["//!", "///", "//"]
@@ -485,9 +499,6 @@ fn comment_prefix(line: &str) -> Option<&'static str> {
         .find(|prefix| line.starts_with(prefix))
 }
 
-/// Each copyright notice in `path`: the comment holding a line that starts with Copyright,
-/// with its comment markers removed. A line comment's notice is the run of lines with the
-/// same marker; a block comment's runs from its `/*` to its `*/`.
 fn notices_in(path: &Path) -> Result<Vec<String>, String> {
     let source = read(path)?;
     let lines: Vec<&str> = source.lines().collect();
@@ -566,12 +577,6 @@ fn notices_in(path: &Path) -> Result<Vec<String>, String> {
     Ok(notices)
 }
 
-/// The notices in `libm`'s sources, each text once with the files under `library/` that carry
-/// it. `libm/LICENSE.txt` names Sun Microsystems and FreeBSD's authors only in summary; their
-/// terms (Sun's "provided that this notice is preserved", a BSD clause that a binary
-/// reproduce the notice) and CORE-MATH's holders are in the sources. All of them are quoted:
-/// which `libm` functions a target's `compiler_builtins` exports differs by target, and the C
-/// binding's static library carries every object of `compiler_builtins`.
 fn libm_notices(library: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
     let src = library.join("compiler-builtins/libm/src");
     let mut files = Vec::new();
@@ -585,8 +590,6 @@ fn libm_notices(library: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
             .to_string_lossy()
             .replace('\\', "/");
         let found = notices_in(path)?;
-        // A notice the parser does not recognise, `Copyright` mid-line among them, stops the
-        // rendering instead of leaving its file out.
         if found.is_empty() && read(path)?.contains("Copyright") {
             return Err(format!(
                 "{}: `Copyright` in a form no notice is read from",
@@ -650,7 +653,6 @@ mod tests {
         );
     }
 
-    /// A `library/vendor` with one directory per name in `dirs`, under a fresh temp dir.
     fn vendor_with(tag: &str, dirs: &[&str]) -> PathBuf {
         let root = std::env::temp_dir().join(format!("std-notice-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -668,7 +670,6 @@ mod tests {
             (found.1.as_str(), found.2.as_str()),
             ("rustc-demangle", "0.1.24")
         );
-        // `std` is a prefix of `std-detect-…`, whose tail does not start with a digit.
         assert!(vendored_dir(&vendor, "std").unwrap().is_none());
         assert!(vendored_dir(&vendor, "gimli").unwrap().is_none());
         std::fs::remove_dir_all(&vendor).unwrap();
@@ -747,7 +748,6 @@ mod tests {
         assert!(err.contains("hashbrown") && !err.contains("core,"));
     }
 
-    /// A `library` holding `files` (path under `library/`, contents), under a fresh temp dir.
     fn library_with(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         let root = vendor_with(tag, &["core/src", "std/src"]);
         for (file, text) in files {
@@ -857,7 +857,6 @@ mod tests {
         )
         .unwrap();
         assert!(libm_notices(&library).is_err());
-        // A block whose lines carry no `*`, and a holder named mid-line.
         for unread in ["/*\nCopyright B\n*/\n", "/* (C) Copyright B */\n"] {
             std::fs::write(library.join("compiler-builtins/libm/src/math/d.rs"), unread).unwrap();
             assert!(libm_notices(&library).is_err(), "{unread:?}");
@@ -888,8 +887,89 @@ mod tests {
             <b>File/Directory:</b> <code>ignored</code>\n";
         let entries = in_tree_entries(html).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].path, "library/core/src/unicode/unicode_data.rs");
+        assert_eq!(
+            entries[1].paths,
+            ["library/core/src/unicode/unicode_data.rs"]
+        );
         assert_eq!(entries[1].license, "Unicode-3.0");
         assert_eq!(entries[0].copyright, ["The Rust Project Developers"]);
+    }
+
+    #[test]
+    fn in_tree_entries_joins_exceptions_to_their_directory_and_reads_groups() {
+        let html = r#"<h2 id="in-tree-files">In-tree files</h2>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>.</code>
+    </p>
+    <p><b>License:</b> Apache-2.0 OR MIT</p>
+    <p><b>Exceptions:</b></p>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>library/core/src/unicode</code>
+    </p>
+    <p><b>License:</b> Unicode-3.0</p>
+    <p><b>Exceptions:</b></p>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>mod.rs</code>
+    </p>
+    <p><b>License:</b> Apache-2.0 OR MIT</p>
+</div>
+</div>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+        <b>File/Directory:</b>
+    </p>
+    <p><b>License:</b> Apache-2.0 WITH LLVM-exception</p>
+    <p><b>Copyright:</b> 2003-2019 University of Illinois at Urbana-Champaign</p>
+</div>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+        <b>File/Directory:</b>
+        <code>library/a.rs</code>
+        <code>library/b</code>
+    </p>
+    <p><b>License:</b> MIT</p>
+</div>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>library</code>
+    </p>
+    <p><b>Exceptions:</b></p>
+<div style="border:1px solid black; padding: 5px;">
+    <p>
+    <b>File/Directory:</b> <code>backtrace</code>
+    </p>
+    <p><b>License:</b> Apache-2.0 OR MIT</p>
+</div>
+</div>
+</div>
+<h2 id="out-of-tree-dependencies">Out-of-tree dependencies</h2>
+"#;
+        let entries = in_tree_entries(html).unwrap();
+        let paths: Vec<String> = entries.iter().map(|e| e.paths.join(" ")).collect();
+        assert_eq!(
+            paths,
+            [
+                ".",
+                "library/core/src/unicode",
+                "library/core/src/unicode/mod.rs",
+                "library/a.rs library/b",
+                "library/backtrace",
+            ]
+        );
+        assert_eq!(entries[2].license, "Apache-2.0 OR MIT");
+        assert_eq!(entries[3].license, "MIT");
+    }
+
+    #[test]
+    fn in_tree_entries_refuses_a_directory_with_no_license_and_no_exceptions() {
+        let html = "<h2 id=\"in-tree-files\">x</h2>
+            <b>File/Directory:</b> <code>a</code>
+            <p><b>License:</b> MIT</p>
+            <b>File/Directory:</b> <code>b</code>
+";
+        assert!(in_tree_entries(html).is_err());
     }
 }

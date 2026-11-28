@@ -1,18 +1,3 @@
-//! KDE: read/watch `kioslaverc` (`linux-kde`: pure Rust `notify` + `configparser`).
-//!
-//! File-based on purpose: see [`super::kioslaverc`] (KIO 6 → libproxy `config-kde`).
-//! Watches the **directory** (not the inode): KConfig atomic rename would orphan a file
-//! watch; also catches a first-time create, in the directories that exist when the watch
-//! is set up (`watch::watch_targets` drops the rest). Like `KSharedConfig::openConfig` with
-//! `KConfig::CascadeConfig`, files from `XDG_CONFIG_DIRS` through `XDG_CONFIG_HOME` are
-//! applied from least to most specific ([`search_dirs`] / `watch::watch_targets`).
-//!
-//! A `kioslaverc` that is a symlink is read through the link, but only its directory is
-//! watched, so an edit to a target in another directory fires nothing and the watch still
-//! reports itself live. `poll_now_re_reads_a_change_no_watch_can_see` in
-//! `tests/linux_watch.rs` uses that as its fixture; `WatchOptions::poll_interval`
-//! is the remedy.
-
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -28,30 +13,15 @@ mod watch;
 
 pub(crate) use watch::{FileWatch, LossFlags, watch};
 
-// `XDG_CONFIG_DIRS`: the colon separated, left-to-right priority list of *system*
-// configuration directories (XDG Base Directory Specification). Unset, empty, or left with
-// nothing after [`search_dirs`] drops the relative entries defaults to the single entry
-// [`DEFAULT_CONFIG_DIRS`].
 const XDG_CONFIG_DIRS: &str = "XDG_CONFIG_DIRS";
 
-// `XDG_CONFIG_DIRS`'s default, per the XDG Base Directory Specification.
 const DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
 
-// The ordered list of directories [`read_store`] and [`watch`] look for `kioslaverc` in.
 fn search_dirs(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
     xdg_config_dirs: Option<&OsStr>,
 ) -> Vec<PathBuf> {
-    // A relative path is not a location: it resolves against the process's current
-    // directory, so a watcher built before a `chdir` would go on watching one directory
-    // while re-reading another. The XDG Base Directory Specification requires it to be
-    // ignored, "All paths set in these environment variables must be absolute. If an
-    // implementation encounters a relative path in any of these variables it should
-    // consider the path invalid and ignore it", and ignoring `XDG_CONFIG_HOME` means
-    // falling back to `$HOME/.config`, which is why this takes the first *usable* of the
-    // two rather than filtering afterwards. `HOME` is held to the same rule because
-    // `$HOME/.config` inherits whatever it held.
     let mut dirs: Vec<PathBuf> = non_empty(xdg_config_home)
         .map(PathBuf::from)
         .into_iter()
@@ -60,7 +30,6 @@ fn search_dirs(
         .into_iter()
         .collect();
 
-    // Split on raw bytes rather than through `str`, which would reject a non-UTF-8 path.
     let mut system: Vec<PathBuf> = non_empty(xdg_config_dirs)
         .unwrap_or_else(|| OsStr::new(DEFAULT_CONFIG_DIRS))
         .as_bytes()
@@ -69,18 +38,10 @@ fn search_dirs(
         .map(|entry| PathBuf::from(OsStr::from_bytes(entry)))
         .filter(|dir| dir.is_absolute())
         .collect();
-    // An `XDG_CONFIG_DIRS` whose every entry was dropped is as good as unset.
     if system.is_empty() {
         system.push(PathBuf::from(DEFAULT_CONFIG_DIRS));
     }
 
-    // `dirs.contains` scans a vector this loop is filling; `BypassRules::dedup_patterns`
-    // and `parse_find_proxy_result` use indexed deduplication. The quadratic scan is
-    // acceptable here because every surviving directory requires a `kioslaverc` open on
-    // each read and watcher wake. A list long enough for deduplication to matter is already
-    // too expensive to walk once. `XDG_CONFIG_DIRS` is written only by the process
-    // launcher; the other three sources are a remote script, a registry value set by group
-    // policy, and a `configd` array.
     for candidate in system {
         if !dirs.contains(&candidate) {
             dirs.push(candidate);
@@ -89,18 +50,10 @@ fn search_dirs(
     dirs
 }
 
-// `value`, unless it is absent or the empty string, the shared "unset or empty" rule
-// `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS` both follow.
-//
-// No input can observe it, because the empty string fails every downstream test as well:
-// `""` is not an absolute path, and an `XDG_CONFIG_DIRS` of `""` splits into one empty
-// entry that the split's own filter drops. It says the spec's rule in the spec's words
-// rather than leaving it to be inferred from three separate guards.
 fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|v| !v.is_empty())
 }
 
-// [`search_dirs`], reading `env`.
 fn config_search_dirs(env: &Env) -> Vec<PathBuf> {
     search_dirs(
         env.var_os("XDG_CONFIG_HOME").as_deref(),
@@ -111,23 +64,11 @@ fn config_search_dirs(env: &Env) -> Vec<PathBuf> {
 
 struct KioslavercRead {
     settings: KioslavercSettings,
-    // Outside the tests the only reader is the `layers =` trace in [`read_store`], which
-    // expands to `()` with `tracing` off, so in that build the field has no
-    // reader. It is kept rather than cfg-ed away because the tests assert which layers the
-    // cascade walked, and `settings` alone cannot show that.
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     paths: Vec<PathBuf>,
     found_proxy_settings: bool,
 }
 
-// Read every existing layer from least to most specific, matching KConfig's cascade.
-// A file-level immutable marker ends the cascade before any more-specific file is read.
-//
-// A layer that exists but cannot be read ends the whole read with an `Err`, rather than
-// being skipped like a missing one. The layers overwrite each other key by key, so a
-// dropped layer does not leave a gap a caller could see; it leaves a different answer,
-// and one that looks exactly like a correct one. Refusing to answer is the only outcome
-// that stays distinguishable.
 fn read_kioslaverc(dirs: Vec<PathBuf>) -> Result<Option<KioslavercRead>, Error> {
     let mut settings = KioslavercSettings::new();
     let mut paths = Vec::new();
@@ -135,8 +76,9 @@ fn read_kioslaverc(dirs: Vec<PathBuf>) -> Result<Option<KioslavercRead>, Error> 
 
     for dir in dirs.into_iter().rev() {
         let path = dir.join(FILE_NAME);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
                 let outcome = apply_proxy_settings(&text, &path, &mut settings)?;
                 found_proxy_settings |= outcome.found_proxy_settings;
                 paths.push(path);
@@ -156,26 +98,20 @@ fn read_kioslaverc(dirs: Vec<PathBuf>) -> Result<Option<KioslavercRead>, Error> 
     }))
 }
 
-// Read and interpret `kioslaverc`.
 pub(crate) fn read_store(env: &Env) -> Result<Reading, Error> {
     let Some(read) = read_kioslaverc(config_search_dirs(env))? else {
         return Ok(Reading::Absent);
     };
 
-    // Which absence, not which answer: entries are stored only while the scanner is inside
-    // the section, so no section found means an empty store, and an empty store carries no
-    // `ProxyType` for `configured_from_kioslaverc` to read; the arm below reaches the same
-    // `Unset`. Distinguishing them lets the debug line avoid reporting a file that has no
-    // `[Proxy Settings]` at all as one that merely sets no `ProxyType`.
     if !read.found_proxy_settings {
         return Ok(Reading::Unset);
     }
     Ok(
-        // `var_os`, not `var().ok()`: the latter cannot tell an unset variable from one
-        // holding bytes that are not UTF-8, and `env_mode` divides on that.
         match kioslaverc::configured_from_kioslaverc(&read.settings, |name: &str| env.var_os(name))?
         {
-            Some(KdeConfig { source, mode }) => Reading::configured(source, mode),
+            Some(KdeConfig { record, dropped }) => {
+                Reading::from_record(record).with_dropped(dropped)
+            }
             None => {
                 crate::trace::debug!(
                     layers = read.paths.len(),
@@ -187,30 +123,15 @@ pub(crate) fn read_store(env: &Env) -> Result<Reading, Error> {
     )
 }
 
-// Build the `configparser::ini::Ini` parser [`proxy_settings`] reads `kioslaverc`
-// with.
 fn kioslaverc_ini() -> configparser::ini::Ini {
-    // `IniDefault` is `#[non_exhaustive]`, so the fields are set on an owned instance
-    // rather than through a struct literal.
     let mut defaults = configparser::ini::IniDefault::default();
     defaults.case_sensitive = true;
     defaults.comment_symbols = vec!['#'];
     defaults.enable_inline_comments = false;
-    // KConfigIniBackend recognises `=`, not configparser's additional default `:`.
-    // Keeping validation and the sequential scanner on the same delimiter avoids
-    // accepting a row the scanner would then interpret as valueless.
     defaults.delimiters = vec!['='];
     configparser::ini::Ini::new_from_defaults(defaults)
 }
 
-// One group header line, read as `KConfigIniBackend::parseConfig` reads it
-// (`kconfigini.cpp`, KF5 and KF6 alike): bracketed parts, each up to the first `]`, joined
-// with `\x1d` into a subgroup path while the next character is `[`; anything after the last
-// part is ignored. A part is exactly `$i` only when it is the line's last bracket: then it
-// marks the file immutable if it comes first, the group otherwise. A part is taken as
-// written (`printableToString` trims and unescapes only a part holding a backslash), so
-// `[ Proxy Settings ]` names a group KDE never reads, and `[Proxy Settings][$e]` names a
-// subgroup of it. `None` for a line with no closing `]`, which KConfig skips.
 struct GroupHeader {
     name: String,
     file_immutable: bool,
@@ -253,20 +174,13 @@ fn group_header(line: &str) -> Option<GroupHeader> {
     }
 }
 
-// Reverse `KConfigIniBackend::stringToPrintable`'s escaping (`kconfigini.cpp`) for one
-// `[Proxy Settings]` value.
 fn printable_to_string(raw: &str) -> String {
-    // printableToString's own fast path: a value with no backslash at all is untouched.
     if !raw.contains('\\') {
         return raw.to_owned();
     }
 
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
-    // Bytes, not characters, because `\x` names a byte: upstream unescapes into a
-    // `QByteArray` and only then reads the whole thing as UTF-8. `\xc3\xa9` is one 'é'
-    // there and would be two Latin-1 characters if each escape became a `char` here --
-    // a different spelling of the same host, which matches nothing and says so nowhere.
     let mut out: Vec<u8> = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < len {
@@ -276,7 +190,6 @@ fn printable_to_string(raw: &str) -> String {
             continue;
         }
         if i + 1 >= len {
-            // A lone trailing backslash is kept literally, as upstream does.
             out.push(b'\\');
             break;
         }
@@ -302,8 +215,6 @@ fn printable_to_string(raw: &str) -> String {
                 i += 2;
             }
             ';' => {
-                // Not a real escape (`.desktop` compatibility): written back out as the
-                // same two characters, neither expanded nor stripped.
                 out.extend_from_slice(b"\\;");
                 i += 2;
             }
@@ -322,32 +233,16 @@ fn printable_to_string(raw: &str) -> String {
                     }
                     i += 4;
                 } else {
-                    // Fewer than two digits remain before the value ends: `x` is
-                    // substituted and the partial digit, if any, is discarded.
                     out.push(b'x');
                     i = len;
                 }
             }
             unknown => {
-                // Upstream parts company here, and this is the one arm that is not a
-                // port of it. `printableToString` writes the backslash, warns, and
-                // returns `false`; its caller counts the error and stores the entry
-                // anyway, half-converted, and un-truncated because the early return
-                // skips the final `truncate`. Handing the value back exactly as written
-                // is the only outcome that is never half of two readings, and it does
-                // not smuggle anything through: every reader that names a destination
-                // either refuses a backslash, `crate::endpoint::parse_host` and
-                // `HostPattern::parse` both count it a forbidden host character, so the
-                // value lands in `rejected`, or carries it into what it reports, which
-                // is `parse_script_location` percent-encoding it so the `file:` URL names
-                // the path KDE stored rather than one a `\` separator invented.
                 warn_unknown_kconfig_escape(unknown);
                 return raw.to_owned();
             }
         }
     }
-    // `QString::fromUtf8` is what upstream finishes with, and it substitutes U+FFFD for a
-    // byte sequence that is not UTF-8 rather than refusing the value.
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -356,9 +251,6 @@ fn push_char(out: &mut Vec<u8>, c: char) {
     out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
 }
 
-// Log-only sink for an unrecognised `\X` escape [`printable_to_string`] gives up on.
-// `escape` is a single character, never a secret on its own, so it is safe to log even
-// though the value it came from may be a password.
 #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
 fn warn_unknown_kconfig_escape(escape: char) {
     crate::trace::warning!(
@@ -367,18 +259,35 @@ fn warn_unknown_kconfig_escape(escape: char) {
     );
 }
 
-// Log-only sink for a `\x` escape whose following characters are not both valid hex
-// digits.
+fn without_empty_keys(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_ascii();
+            match trimmed.split_once('=') {
+                Some((key, _))
+                    if !trimmed.starts_with('[')
+                        && !trimmed.starts_with('#')
+                        && key.trim().is_empty() =>
+                {
+                    ""
+                }
+                _ => line,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn warn_empty_key() {
+    crate::trace::warning!("kioslaverc: skipping a row with an empty key");
+}
+
 fn warn_invalid_hex_escape() {
     crate::trace::warning!(
         "kioslaverc: invalid hex digits in a \\x escape; substituting a literal 'x'"
     );
 }
 
-// Pull and sequentially apply every `[Proxy Settings]` occurrence in a `kioslaverc`.
-// KConfig flags are stateful: `$i` refuses later writes and `$d` deletes an earlier key.
-// Parsing into configparser's HashMaps first would irreversibly lose the file order needed
-// for both rules, so configparser is retained only as the syntax validator.
 #[cfg(test)]
 fn proxy_settings(text: &str, path: &Path) -> Result<Option<KioslavercSettings>, Error> {
     let mut settings = KioslavercSettings::new();
@@ -392,16 +301,13 @@ struct ApplyOutcome {
     file_immutable: bool,
 }
 
-// Apply one file to an existing cascade. KConfig defers a group-immutable marker until
-// the end of its file: repeated sections in that file still contribute entries, while
-// every more-specific file is locked out.
 fn apply_proxy_settings(
     text: &str,
     path: &Path,
     settings: &mut KioslavercSettings,
 ) -> Result<ApplyOutcome, Error> {
     let mut ini = kioslaverc_ini();
-    ini.read(text.to_owned()).map_err(|reason| {
+    ini.read(without_empty_keys(text)).map_err(|reason| {
         Error::io(
             format!("parsing {}", path.display()),
             io::Error::new(io::ErrorKind::InvalidData, reason),
@@ -414,6 +320,7 @@ fn apply_proxy_settings(
     let mut pending_group_immutable = false;
     let mut file_immutable = false;
     let mut found = false;
+    let mut fresh_tombstones = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim_ascii();
@@ -421,31 +328,13 @@ fn apply_proxy_settings(
             continue;
         }
 
-        // Every trim in this loop is the ASCII one on purpose. `kconfigini.cpp` reads the
-        // file as bytes and trims with `QByteArrayView::trimmed()`, which Qt documents as
-        // recognising "only ASCII spacing characters"
-        // (<https://doc.qt.io/qt-6/qbytearray.html#spacing-characters>). Stripping a
-        // U+00A0 or U+3000 that KDE keeps would make this crate honour a proxy setting
-        // the desktop it is reporting on ignores, which is the worse of the two wrong
-        // answers. A UTF-8 BOM ahead of a first-line `[Proxy Settings]` therefore also
-        // defeats the header: U+FEFF is not whitespace on either side, and KConfig
-        // carries no BOM handling anywhere. Do not add BOM stripping for the same reason.
         if trimmed.starts_with('[') {
             let Some(header) = group_header(trimmed) else {
-                // KConfig warns and skips the line, staying in the group it was in, but
-                // only after resetting the group's lock to the file's, which it does first.
                 current_group_immutable = in_proxy_settings && file_immutable;
                 continue;
             };
             file_immutable |= header.file_immutable;
             in_proxy_settings = header.name == kioslaverc::SECTION;
-            // `file_immutable ||` is this function stating its own half of the rule, and no
-            // input can observe it: the only caller that walks more than one file,
-            // [`read_kioslaverc`], stops on the same flag, so the entries this marks are
-            // never offered to a later file. It stays because the sentence above is a
-            // contract about `apply_proxy_settings`: a caller that read on rather than
-            // breaking would need this term, and would get no test failure if it
-            // were gone.
             current_group_immutable =
                 in_proxy_settings && (file_immutable || header.group_immutable);
             pending_group_immutable |= current_group_immutable;
@@ -457,22 +346,22 @@ fn apply_proxy_settings(
             continue;
         }
 
-        // On `trimmed`, like every test above it: the section test and the comment test
-        // both run on the trimmed line, and a row that split on the raw one would disagree
-        // with them about what the file says. Trimming the key half here as well would be
-        // the same rule in a second place; [`kioslaverc::normalize_key`] already does it,
-        // and it is the one function every reader of a key goes through.
         let (raw_key, value) = match trimmed.split_once('=') {
             Some((key, value)) => (key, Some(printable_to_string(value.trim_ascii()))),
             None => (trimmed, None),
         };
-        // A valueless `$d` is how KConfig serializes a deletion. Other valueless rows
-        // carry no setting and are ignored.
-        if value.is_some() || kioslaverc::has_kconfig_flag(raw_key, 'd') {
-            settings.apply(raw_key, value, current_group_immutable);
+        if raw_key.trim_ascii().is_empty() {
+            warn_empty_key();
+            continue;
+        }
+        if (value.is_some() || kioslaverc::has_kconfig_flag(raw_key, 'd'))
+            && settings.apply(raw_key, value, current_group_immutable)
+        {
+            fresh_tombstones.push(kioslaverc::normalize_key(raw_key).to_owned());
         }
     }
 
+    settings.end_of_file(&fresh_tombstones);
     if pending_group_immutable {
         settings.mark_group_immutable();
     }
@@ -487,16 +376,19 @@ mod tests {
     use super::*;
 
     use crate::config::ProxyConfigSource;
-    use crate::endpoint::Scheme;
-    use crate::mode::ProxyMode;
+    use crate::endpoint::{ProxyEndpoint, ProxyEntry, Scheme};
+    use crate::settings::{Effective, PacSource, SourceRecord};
 
-    // ----------------------------------------------------------------------------
-    // search_dirs: pure, so no real filesystem or environment involved.
-    // ----------------------------------------------------------------------------
+    fn endpoint(record: &SourceRecord, scheme: Scheme) -> Option<&ProxyEndpoint> {
+        record.effective().manual()?.entry_for(scheme)?.endpoint()
+    }
+
+    fn entry(record: &SourceRecord, scheme: Scheme) -> Option<&ProxyEntry> {
+        record.effective().manual()?.entry_for(scheme)
+    }
 
     #[test]
     fn search_dirs_respects_xdg_config_home_dirs_and_defaults() {
-        // `XDG_CONFIG_HOME`, `HOME`, `XDG_CONFIG_DIRS`, the whole expected list.
         type Case<'a> = (
             Option<&'a OsStr>,
             Option<&'a OsStr>,
@@ -515,9 +407,6 @@ mod tests {
                     PathBuf::from("/usr/local/etc/xdg"),
                 ],
             ),
-            // Unset and empty `XDG_CONFIG_HOME` both derive `$HOME/.config`, and it leads.
-            // `/etc/xdg` follows it because `XDG_CONFIG_DIRS` is unset here too -- these two
-            // rows say what the *whole* list is, not just what its head is.
             (
                 None,
                 Some(OsStr::new("/home/alice")),
@@ -570,8 +459,6 @@ mod tests {
                     PathBuf::from("/opt/xdg"),
                 ],
             ),
-            // A daemon with a scrubbed environment: no user directory to derive, but the
-            // system-wide default is still searched.
             (
                 None,
                 None,
@@ -579,10 +466,6 @@ mod tests {
                 &[PathBuf::from("/etc/xdg")],
             ),
             (None, None, None, &[PathBuf::from(DEFAULT_CONFIG_DIRS)]),
-            // A relative path is invalid, not a path to resolve. Ignoring
-            // `XDG_CONFIG_HOME` leaves `$HOME/.config` to be derived, exactly as an unset
-            // one would -- so `relative/kioslaverc` under the current directory is never
-            // opened, and the user layer is not lost either.
             (
                 Some(OsStr::new("relative")),
                 Some(OsStr::new("/home/alice")),
@@ -592,8 +475,6 @@ mod tests {
                     PathBuf::from("/etc/xdg"),
                 ],
             ),
-            // With nothing absolute to fall back to, the user layer drops out rather than
-            // becoming a directory that means something different after a `chdir`.
             (
                 Some(OsStr::new("relative")),
                 Some(OsStr::new("also/relative")),
@@ -606,8 +487,6 @@ mod tests {
                 None,
                 &[PathBuf::from("/etc/xdg")],
             ),
-            // A relative entry is dropped from the list, and a list left with nothing
-            // falls back the same way an unset one does.
             (
                 None,
                 None,
@@ -630,9 +509,6 @@ mod tests {
         }
     }
 
-    // Build `<temp>/proxy-watch-kde-<name>-<pid>/{a,b,c,…}`, creating the directories
-    // named in `existing` and a `kioslaverc` in each directory named in `holding`.
-    // Returns the root plus the full candidate list, existing or not.
     pub(super) fn fixture(
         name: &str,
         candidates: &[&str],
@@ -669,7 +545,6 @@ mod tests {
         }
     }
 
-    // A realistic file, complete with the KConfig flags a generic INI parser keeps.
     const SAMPLE: &str = "\
 [$Version]
 update_info=kioslave.upd:kioslave
@@ -689,19 +564,17 @@ Proxy Config Script[$e]=/home/alice/proxy.pac
             .unwrap()
             .expect("[Proxy Settings][$i] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-        assert_eq!(config.source, ProxyConfigSource::Kioslaverc);
+        assert_eq!(config.record.source, ProxyConfigSource::Kioslaverc);
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "proxy.corp:8080"
         );
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Https).unwrap().authority(),
+            endpoint(&config.record, Scheme::Https).unwrap().authority(),
             "proxy.corp:3128"
         );
     }
 
-    // KConfig applies physical rows in file order. The second row replaces the first and
-    // then `$i` freezes the logical key.
     #[test]
     fn a_later_immutable_spelling_replaces_an_earlier_value() {
         let text = "\
@@ -715,7 +588,7 @@ httpProxy[$i]=http://flagged.corp:9090
             .expect("[Proxy Settings] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "flagged.corp:9090"
         );
     }
@@ -733,16 +606,11 @@ httpProxy=proxy.corp:8080
             .expect("[Proxy Settings] is present");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "proxy.corp:8080"
         );
     }
 
-    // The group marker freezes the keys it covered, not only the group. The *group* lock is
-    // deferred to the end of the file, so a repeated section in that same file is still read;
-    // what stops it overwriting the administrator's value is the immutability the marker put
-    // on the entry itself. Nothing else in this file observes that argument, a later file
-    // is refused by the deferred group lock instead.
     #[test]
     fn a_group_marker_freezes_its_keys_against_a_later_section_in_the_same_file() {
         let text = "\
@@ -758,7 +626,7 @@ httpProxy=later.corp:9090
             .expect("[Proxy Settings] is present");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "locked.corp:8080"
         );
     }
@@ -775,20 +643,12 @@ httpProxy[$d]
             .unwrap()
             .expect("[Proxy Settings] is present");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-        assert!(config.mode.endpoint_for(Scheme::Http).is_none());
+        assert!(endpoint(&config.record, Scheme::Http).is_none());
     }
 
-    // The row above only shows the deleted value not coming back, which a blank would do
-    // too. A deletion is not a blank: `[$d]` removes the key, so the slot was never named
-    // and no entry is filed for it, while `httpProxy=` names the slot with nothing in it
-    // and files `Disabled`. Both route direct, so only the map tells them apart, and that
-    // is the difference between "KDE turned this scheme's proxy off" and "KDE says nothing
-    // about this scheme". Another slot has to carry a proxy for either to be visible at
-    // all: with nothing left in the map `manual_mode` answers `Direct` whichever way this
-    // goes.
     #[test]
-    fn a_deleted_entry_is_not_a_blank_one() {
-        let mode_after = |last_row: &str| {
+    fn a_deleted_entry_and_a_blank_one_both_clear_an_earlier_value() {
+        let record_after = |last_row: &str| {
             let text = format!(
                 "[Proxy Settings]\nProxyType=1\nftpProxy=ftp.corp:2121\nhttpProxy=old.corp:8080\n{last_row}\n"
             );
@@ -797,23 +657,12 @@ httpProxy[$d]
                 .expect("[Proxy Settings] is present");
             kioslaverc::config_from_kioslaverc(&settings, |_| None)
                 .unwrap()
-                .mode
+                .record
         };
-        assert!(
-            mode_after("httpProxy[$d]")
-                .entry_for(Scheme::Http)
-                .is_none()
-        );
-        assert!(matches!(
-            mode_after("httpProxy=").entry_for(Scheme::Http),
-            Some(crate::endpoint::ProxyEntry::Disabled)
-        ));
+        assert!(entry(&record_after("httpProxy[$d]"), Scheme::Http).is_none());
+        assert!(entry(&record_after("httpProxy="), Scheme::Http).is_none());
     }
 
-    // KConfig reads a flag suffix left to right and stops at `d`, so the immutability counts
-    // only when `i` comes first. `[$di]` is what KConfig's own writer emits for an immutable
-    // deletion, and reads back as a plain one; reading it as immutable would refuse a value
-    // KDE applies and answer Direct where the desktop proxies.
     #[test]
     fn an_immutable_deletion_refuses_a_later_recreation_only_when_i_comes_first() {
         let http_after = |flags: &str| {
@@ -824,11 +673,10 @@ httpProxy[$d]
             let settings = proxy_settings(&text, Path::new("kioslaverc"))
                 .unwrap()
                 .expect("[Proxy Settings] is present");
-            kioslaverc::config_from_kioslaverc(&settings, |_| None)
+            let record = kioslaverc::config_from_kioslaverc(&settings, |_| None)
                 .unwrap()
-                .mode
-                .endpoint_for(Scheme::Http)
-                .map(|endpoint| endpoint.authority())
+                .record;
+            endpoint(&record, Scheme::Http).map(ProxyEndpoint::authority)
         };
         assert_eq!(http_after("$id"), None);
         assert_eq!(http_after("$di").as_deref(), Some("new.corp:9090"));
@@ -848,7 +696,7 @@ httpProxy=last.corp:9090
             .expect("[Proxy Settings] is present");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "last.corp:9090"
         );
     }
@@ -867,9 +715,9 @@ httpProxy[$e]=$PROXY_WATCH_KDE_TEST:8080
             panic!("ProxyType=1 must not consult the environment")
         })
         .unwrap();
-        assert!(config.mode.endpoint_for(Scheme::Http).is_none());
+        assert!(endpoint(&config.record, Scheme::Http).is_none());
         assert_eq!(
-            config.mode.rejected().unwrap()[0].redacted_input(),
+            config.record.rejected()[0].redacted_input(),
             "$PROXY_WATCH_KDE_TEST:8080"
         );
     }
@@ -892,11 +740,11 @@ httpsProxy=second.corp:8443
             .expect("[Proxy Settings] is present");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "first.corp:8080"
         );
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Https).unwrap().authority(),
+            endpoint(&config.record, Scheme::Https).unwrap().authority(),
             "second.corp:8443"
         );
     }
@@ -922,7 +770,7 @@ httpsProxy=second.corp:8443
         );
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "user.corp:9090"
         );
     }
@@ -944,7 +792,7 @@ httpsProxy=second.corp:8443
         let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "system.corp:8080"
         );
     }
@@ -966,22 +814,12 @@ httpsProxy=second.corp:8443
         let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "system.corp:8080"
         );
-        assert!(config.mode.endpoint_for(Scheme::Https).is_none());
+        assert!(endpoint(&config.record, Scheme::Https).is_none());
     }
 
-    // The group lock is deferred to the end of the file, so `pending_group_immutable`
-    // accumulates rather than following the last header it saw: a `[Proxy Settings][$i]`
-    // and then a plain `[Proxy Settings]` in the same file must still lock the group.
-    // Tracking the last header instead lets the administrator's lock be undone by an
-    // unflagged repetition of its own group, which is what KConfig writes whenever a
-    // second component appends a key to a file that already has the section.
-    //
-    // The test above cannot see that: the marker also marks the entries it covered, so a
-    // user file rewriting the *same* keys is refused either way. Only a key the system file
-    // never named separates the group lock from the per-entry one.
     #[test]
     fn a_repeated_group_after_the_marker_does_not_unlock_it() {
         let f = fixture(
@@ -1005,25 +843,15 @@ httpsProxy=second.corp:8443
         let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "system.corp:8080"
         );
         assert!(
-            config.mode.endpoint_for(Scheme::Https).is_none(),
+            endpoint(&config.record, Scheme::Https).is_none(),
             "a slot the locked group never named is still refused"
         );
     }
 
-    // Whether a `[Proxy Settings]` group was seen is a fold over the whole cascade, not the
-    // most-specific layer's own answer, and the two differ on an ordinary KDE desktop:
-    // `~/.config/kioslaverc` carries a great deal that has nothing to do with proxying, so a
-    // user layer that exists and names no proxy group is the common case rather than a
-    // contrived one. [`read_store`] turns a `false` here straight into [`Reading::Unset`]
-    // without ever asking what `ProxyType` the merged settings hold: the equivalence its
-    // comment argues (no group means an empty store means no `ProxyType`) is true of one
-    // file and false across a cascade. Folded per-layer instead of accumulated, the machine
-    // below reports no KDE configuration at all and sends its traffic straight past the
-    // proxy its administrator set.
     #[test]
     fn a_user_layer_without_the_group_does_not_unfind_the_system_layer() {
         let f = fixture("group-fold", &["home", "etc"], &["home", "etc"], &[]);
@@ -1046,7 +874,7 @@ httpsProxy=second.corp:8443
         );
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "system.corp:8080"
         );
     }
@@ -1069,14 +897,11 @@ httpsProxy=second.corp:8443
         assert_eq!(read.paths, vec![f.dirs[1].join(FILE_NAME)]);
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "system.corp:8080"
         );
     }
 
-    // KConfig takes a bracketed part as written, so `[ $i ]` is a group named ` $i `, not the
-    // file marker: it locks nothing, and the user layer above reads on. Treating it as the
-    // marker would answer with a lock the desktop does not apply.
     #[test]
     fn a_padded_file_immutable_marker_is_an_ordinary_group() {
         let f = fixture(
@@ -1100,15 +925,25 @@ httpsProxy=second.corp:8443
         assert_eq!(read.paths.len(), 2, "{:?}", read.paths);
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
         assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
             "user.corp:9090"
         );
     }
 
-    // Group headers as `kconfigini.cpp` reads them: anything after the closing `]` is ignored
-    // (so the section still opens, losing it reads a proxied desktop as unconfigured), a
-    // second bracket that is not a final `$i` names a subgroup, and padding inside the
-    // brackets is part of the name.
+    #[test]
+    fn an_unclosed_header_releases_the_group_lock_and_keeps_the_group() {
+        let text = "[Proxy Settings][$i]\nProxyType=1\n[Proxy Settings][x\n\
+                    httpProxy=b.corp:1\nhttpProxy=c.corp:1\n";
+        let settings = proxy_settings(text, Path::new("kioslaverc"))
+            .unwrap()
+            .expect("[Proxy Settings] is present");
+        let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
+        assert_eq!(
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
+            "c.corp:1"
+        );
+    }
+
     #[test]
     fn a_group_header_is_read_as_kconfig_reads_it() {
         let opens = |header: &str| {
@@ -1123,14 +958,12 @@ httpsProxy=second.corp:8443
         assert!(opens("[Proxy Settings][$i]"));
         assert!(!opens("[ Proxy Settings ]"));
         assert!(!opens("[Proxy Settings][$e]"));
-        // The space ends the header, so the `[$i]` after it is ignored text, not a lock.
         assert!(opens("[Proxy Settings] [$i]"));
         assert!(
             !group_header("[Proxy Settings] [$i]")
                 .unwrap()
                 .group_immutable
         );
-        // No closing bracket: KConfig skips the line, and the validator here refuses the file.
         assert!(proxy_settings("[Proxy Settings\nProxyType=1\n", Path::new("kioslaverc")).is_err());
 
         let header = group_header("[Proxy Settings][$i]").unwrap();
@@ -1141,14 +974,6 @@ httpsProxy=second.corp:8443
         assert_eq!(group_header("[a][b]x").unwrap().name, "a\x1db");
     }
 
-    // A layer that exists but cannot be read ends the whole read; see [`read_kioslaverc`].
-    // Skipped instead, this reads as `system.corp:8080`, indistinguishable from a correct
-    // reading of a machine whose user layer holds nothing, so a caller has no way to
-    // tell that the layer which was supposed to have the last word never spoke.
-    //
-    // The unreadable layer is a directory rather than a mode-000 file because root ignores
-    // the mode bits, and this has to mean the same thing in a container that runs the suite
-    // as root as it does on a developer's machine.
     #[test]
     fn a_layer_that_exists_but_cannot_be_read_refuses_the_whole_read() {
         let f = fixture("unreadable", &["home", "etc"], &["home", "etc"], &[]);
@@ -1172,6 +997,23 @@ httpsProxy=second.corp:8443
     }
 
     #[test]
+    fn a_byte_that_is_not_utf8_does_not_make_the_layer_unreadable() {
+        let f = fixture("latin1", &["home"], &["home"], &[]);
+        std::fs::write(
+            f.dirs[0].join(FILE_NAME),
+            b"[Cookie Policy]\n# caf\xe9\n[Proxy Settings]\nProxyType=1\nhttpProxy=proxy.corp:8080\n",
+        )
+        .unwrap();
+
+        let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
+        let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
+        assert_eq!(
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
+            "proxy.corp:8080"
+        );
+    }
+
+    #[test]
     fn a_user_deletion_removes_a_system_value() {
         let f = fixture("delete", &["home", "etc"], &["home", "etc"], &[]);
         std::fs::write(
@@ -1187,51 +1029,125 @@ httpsProxy=second.corp:8443
 
         let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
         let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
-        assert!(config.mode.endpoint_for(Scheme::Http).is_none());
+        assert!(endpoint(&config.record, Scheme::Http).is_none());
     }
 
-    // A deletion of a key no layer has set yet still leaves a tombstone, as `setEntry`
-    // inserts one; an immutable one (`[$id]`) blocks the more specific layer.
     #[test]
-    fn an_absent_immutable_deletion_blocks_a_later_layer() {
-        let f = fixture("absent-delete-id", &["home", "etc"], &["home", "etc"], &[]);
-        std::fs::write(
-            f.dirs[1].join(FILE_NAME),
-            "[Proxy Settings]\nProxyType=1\nhttpProxy[$id]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            f.dirs[0].join(FILE_NAME),
-            "[Proxy Settings]\nhttpProxy=user.corp:9090\n",
-        )
-        .unwrap();
-
-        let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
-        let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
-        assert!(config.mode.endpoint_for(Scheme::Http).is_none());
-    }
-
-    // `[$di]` is not immutable when read back, so the same layout lets the user layer win.
-    #[test]
-    fn an_absent_immutable_deletion_does_not_block_a_later_layer() {
-        let f = fixture("absent-delete", &["home", "etc"], &["home", "etc"], &[]);
-        std::fs::write(
-            f.dirs[1].join(FILE_NAME),
-            "[Proxy Settings]\nProxyType=1\nhttpProxy[$di]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            f.dirs[0].join(FILE_NAME),
-            "[Proxy Settings]\nhttpProxy=user.corp:9090\n",
-        )
-        .unwrap();
-
-        let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
-        let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
-        assert_eq!(
-            config.mode.endpoint_for(Scheme::Http).unwrap().authority(),
-            "user.corp:9090"
+    fn an_immutable_deletion_blocks_a_later_layer_only_after_a_value() {
+        const HEAD: &str = "[Proxy Settings]\nProxyType=1\n";
+        const USER: &str = "[Proxy Settings]\nhttpProxy=user.corp:1\n";
+        type Case = (
+            &'static str,
+            [Option<&'static str>; 3],
+            Option<&'static str>,
         );
+        let cases: [Case; 12] = [
+            (
+                "d-then-set-no-user",
+                [None, Some("httpProxy[$d]\nhttpProxy=sys.corp:2\n"), None],
+                Some("sys.corp:2"),
+            ),
+            (
+                "id-alone",
+                [None, Some("httpProxy[$id]\n"), Some(USER)],
+                Some("user.corp:1"),
+            ),
+            (
+                "id-then-set",
+                [
+                    None,
+                    Some("httpProxy[$id]\nhttpProxy=sys.corp:2\n"),
+                    Some(USER),
+                ],
+                Some("user.corp:1"),
+            ),
+            (
+                "id-then-set-no-user",
+                [None, Some("httpProxy[$id]\nhttpProxy=sys.corp:2\n"), None],
+                None,
+            ),
+            (
+                "id-then-plain-delete",
+                [None, Some("httpProxy[$id]\nhttpProxy[$d]\n"), Some(USER)],
+                Some("user.corp:1"),
+            ),
+            (
+                "set-then-id",
+                [
+                    None,
+                    Some("httpProxy=sys.corp:2\nhttpProxy[$id]\n"),
+                    Some(USER),
+                ],
+                None,
+            ),
+            (
+                "lower-set-then-id",
+                [
+                    Some("httpProxy=low.corp:3\n"),
+                    Some("httpProxy[$id]\n"),
+                    Some(USER),
+                ],
+                None,
+            ),
+            (
+                "lower-id-then-set",
+                [
+                    Some("httpProxy[$id]\n"),
+                    Some("httpProxy=mid.corp:2\n"),
+                    Some(USER),
+                ],
+                Some("user.corp:1"),
+            ),
+            (
+                "di-alone",
+                [None, Some("httpProxy[$di]\n"), Some(USER)],
+                Some("user.corp:1"),
+            ),
+            (
+                "set-then-di",
+                [
+                    None,
+                    Some("httpProxy=sys.corp:2\nhttpProxy[$di]\n"),
+                    Some(USER),
+                ],
+                Some("user.corp:1"),
+            ),
+            (
+                "user-id-then-set",
+                [
+                    None,
+                    None,
+                    Some("[Proxy Settings]\nProxyType=1\nhttpProxy[$id]\nhttpProxy=user.corp:1\n"),
+                ],
+                None,
+            ),
+            (
+                "group-i-delete",
+                [None, Some("httpProxy[$d]\n"), Some(USER)],
+                None,
+            ),
+        ];
+        for (name, layers, expected) in cases {
+            let f = fixture(name, &["home", "etc", "low"], &["home", "etc", "low"], &[]);
+            for (index, layer) in layers.iter().enumerate() {
+                let Some(body) = layer else { continue };
+                let text = match index {
+                    2 => body.to_string(),
+                    _ if name == "group-i-delete" => {
+                        format!("[Proxy Settings][$i]\nProxyType=1\n{body}")
+                    }
+                    _ => format!("{HEAD}{body}"),
+                };
+                std::fs::write(f.dirs[2 - index].join(FILE_NAME), text).unwrap();
+            }
+            let read = read_kioslaverc(f.dirs.clone()).unwrap().unwrap();
+            let config = kioslaverc::config_from_kioslaverc(&read.settings, |_| None).unwrap();
+            assert_eq!(
+                endpoint(&config.record, Scheme::Http).map(|endpoint| endpoint.authority()),
+                expected.map(str::to_owned),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1244,12 +1160,6 @@ httpsProxy=second.corp:8443
         );
     }
 
-    // KConfig reads the file as bytes and trims with `QByteArrayView::trimmed()`, which Qt
-    // documents as recognising "only ASCII spacing characters"
-    // (<https://doc.qt.io/qt-6/qbytearray.html#spacing-characters>). U+3000 is therefore
-    // not whitespace to KDE: the first line is not a group header, the section never
-    // opens, and the desktop applies none of this. Reading it as a header would make this
-    // crate report a proxy the desktop ignores.
     #[test]
     fn a_non_ascii_space_does_not_open_a_section_kconfig_leaves_shut() {
         let text = "\u{3000}[Proxy Settings]\nProxyType=1\nhttpProxy=http://proxy.corp:8080\n";
@@ -1261,8 +1171,17 @@ httpsProxy=second.corp:8443
         );
     }
 
-    // The same predicate one level down: a key KConfig keeps a U+00A0 on is not the key
-    // this crate is looking for, so the entry configures nothing on the desktop either.
+    #[test]
+    fn a_bom_before_the_first_header_leaves_it_unreadable_as_kconfig_does() {
+        let text = "\u{feff}[Proxy Settings]\nProxyType=1\nhttpProxy=http://proxy.corp:8080\n";
+        assert!(
+            proxy_settings(text, Path::new("kioslaverc"))
+                .unwrap()
+                .is_none(),
+            "a BOM ahead of `[` leaves the line an ordinary one for KConfig"
+        );
+    }
+
     #[test]
     fn a_non_ascii_space_stays_on_a_key_the_way_kconfig_keeps_it() {
         let text = "[Proxy Settings]\nProxyType=1\n\u{a0}httpProxy=http://proxy.corp:8080\n";
@@ -1271,20 +1190,12 @@ httpsProxy=second.corp:8443
             .expect("[Proxy Settings] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert!(
-            config.mode.endpoint_for(Scheme::Http).is_none(),
+            endpoint(&config.record, Scheme::Http).is_none(),
             "`\u{a0}httpProxy` is not `httpProxy`: {:?}",
-            config.mode
+            config.record
         );
     }
 
-    // ----------------------------------------------------------------------------
-    // `#`/`;` inside a value must not be mistaken for a comment introducer.
-    // ----------------------------------------------------------------------------
-
-    // The *full* value reaches `manual_mode` (see [`kioslaverc_ini`]).
-    // `ProxyEndpoint::parse` still cannot treat a `#` inside userinfo as a literal
-    // character, so this entry ends up in `rejected` rather than resolving. What this
-    // checks is that `rejected` carries the true, masked address, not a truncated one.
     #[test]
     fn a_hash_in_a_manual_proxy_password_is_not_truncated_by_the_ini_parser() {
         let text = "\
@@ -1297,19 +1208,17 @@ httpProxy=http://user:pa#ss@proxy.example:8080
             .expect("[Proxy Settings][$i] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
         assert!(
-            config.mode.endpoint_for(Scheme::Http).is_none(),
+            endpoint(&config.record, Scheme::Http).is_none(),
             "endpoint.rs's own userinfo/`#` gap still drops this entry"
         );
         assert_eq!(
-            config.mode.rejected().unwrap()[0].redacted_input(),
-            "http://user:***@proxy.example:8080",
+            config.record.rejected()[0].redacted_input(),
+            "http://***@proxy.example:8080",
             "rejected must carry the full, un-truncated (and masked) address, not a \
              truncated remnant"
         );
     }
 
-    // The `;` twin of the test above. Unlike `#`, a `;` inside userinfo is not a
-    // delimiter anywhere downstream either, so this one resolves completely.
     #[test]
     fn a_semicolon_in_a_manual_proxy_password_is_not_truncated_by_the_ini_parser() {
         let text = "\
@@ -1321,21 +1230,14 @@ httpProxy=http://user:pa;ss@proxy.example:8080
             .unwrap()
             .expect("[Proxy Settings][$i] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-        let endpoint = config
-            .mode
-            .endpoint_for(Scheme::Http)
+        let http = endpoint(&config.record, Scheme::Http)
             .expect("a `;` must not be mistaken for a comment introducer");
-        assert_eq!(endpoint.authority(), "proxy.example:8080");
-        let auth = endpoint.auth.as_ref().expect("userinfo was present");
+        assert_eq!(http.authority(), "proxy.example:8080");
+        let auth = http.auth.as_ref().expect("userinfo was present");
         assert_eq!(auth.username(), "user");
         assert_eq!(auth.password(), Some("pa;ss"));
     }
 
-    // `Proxy Config Script` twin: a `#` in the *path* survives the INI read intact.
-    // `parse_script_location` escapes it, because in a file name a `#` is a byte and not
-    // the fragment delimiter it would be in a URL. What this isolates is the INI layer:
-    // a truncated read would have dropped the `#…` suffix, showing up here as a path that
-    // stops at `proxy`.
     #[test]
     fn a_hash_in_a_proxy_config_script_path_is_not_truncated_by_the_ini_parser() {
         let text = "\
@@ -1347,8 +1249,8 @@ Proxy Config Script[$e]=/home/alice/proxy#1.pac
             .unwrap()
             .expect("[Proxy Settings][$i] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-        match config.mode {
-            ProxyMode::Pac { url, .. } => {
+        match config.record.effective() {
+            Effective::Pac(PacSource::Url(url)) => {
                 assert_eq!(url.path(), "/home/alice/proxy%231.pac");
                 assert_eq!(
                     url.fragment(),
@@ -1356,15 +1258,10 @@ Proxy Config Script[$e]=/home/alice/proxy#1.pac
                     "the `#` names a byte in the file, so nothing is left over as a fragment"
                 );
             }
-            other => panic!("expected a PAC mode, got {other:?}"),
+            other => panic!("expected a PAC script, got {other:?}"),
         }
     }
 
-    // Only *inline* comment stripping is disabled: a `#` at the very start of a line,
-    // `kconfigini.cpp`'s own rule, must still drop the whole line.
-    //
-    // Exercises `configparser` directly (through [`kioslaverc_ini`]), because a dropped
-    // line and a kept line that matches no known key are both invisible higher up.
     #[test]
     fn a_leading_hash_line_is_still_dropped_as_a_comment() {
         let text = "\
@@ -1381,8 +1278,6 @@ ProxyType=1
         );
     }
 
-    // KConfig gives `;` no comment role at all, so a `;`-led line is not dropped; the
-    // `;` is retained as the literal first character of a key. Intentional.
     #[test]
     fn a_leading_semicolon_line_is_not_a_comment() {
         let text = "\
@@ -1401,14 +1296,44 @@ ProxyType=1
         );
     }
 
-    // The `configparser` read is kept only as a syntax validator (nothing higher up looks
-    // at the maps it builds), and this is what the validation is worth. The sequential
-    // scanner below it is forgiving: a row it cannot make sense of is not a
-    // section header and carries no `=`, so it is skipped in silence, and the file goes on
-    // to answer with the keys around it. So a `kioslaverc` truncated mid-write, or one an
-    // editor mangled, would otherwise be reported as an ordinary proxy configuration whose
-    // damaged part happens to say nothing. Refusing the file is what keeps that
-    // distinguishable, and only the validator can refuse it.
+    #[test]
+    fn a_row_with_an_empty_key_is_skipped() {
+        let text = "\
+[Other]
+=junk
+[Proxy Settings]
+ProxyType=1
+ = also junk
+httpProxy=http://proxy.corp:8080
+";
+        let settings = proxy_settings(text, Path::new("/etc/xdg/kioslaverc"))
+            .expect("a row with an empty key does not refuse the file")
+            .expect("the file has [Proxy Settings]");
+        let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
+        assert_eq!(
+            endpoint(&config.record, Scheme::Http).unwrap().authority(),
+            "proxy.corp:8080"
+        );
+    }
+
+    #[test]
+    fn a_key_the_ini_parser_trims_to_nothing_does_not_refuse_the_file() {
+        for key in ["\u{a0}", "\u{3000}", "\u{b}"] {
+            let text = format!(
+                "[Proxy Settings]\nProxyType=1\n{key}=x\nhttpProxy=http://proxy.corp:8080\n"
+            );
+            let settings = proxy_settings(&text, Path::new("kioslaverc"))
+                .unwrap_or_else(|error| panic!("{key:?}: {error}"))
+                .expect("the file has [Proxy Settings]");
+            let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
+            assert_eq!(
+                endpoint(&config.record, Scheme::Http).unwrap().authority(),
+                "proxy.corp:8080",
+                "{key:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_file_the_ini_syntax_refuses_is_refused_whole() {
         let text = "\
@@ -1417,8 +1342,6 @@ ProxyType=1
 httpProxy=http://proxy.corp:8080
 [truncated
 ";
-        // The scanner on its own would answer with the proxy above: `[truncated` opens no
-        // section and holds no `=`, so it never reaches `KioslavercSettings`.
         let Err(error) = proxy_settings(text, Path::new("/etc/xdg/kioslaverc")) else {
             panic!("an unclosed section is not a kioslaverc");
         };
@@ -1429,16 +1352,6 @@ httpProxy=http://proxy.corp:8080
         assert_eq!(source.kind(), io::ErrorKind::InvalidData);
     }
 
-    // ----------------------------------------------------------------------------
-    // KConfig's escaping must be reversed before a value reaches `manual_mode`, see
-    // `printable_to_string` for the escape table. Every test below goes through the real
-    // `configparser` INI read, because a hand-built `KioslavercSettings` cannot see this
-    // class of bug at all.
-    // ----------------------------------------------------------------------------
-
-    // KConfig protects a value's *leading or trailing* space, never one in the middle,
-    // by writing `\s`. Unreversed, `\shttp://…\s` reaches `ProxyEndpoint::parse` as
-    // literal characters and fails to parse at all.
     #[test]
     fn leading_and_trailing_space_is_reversed_before_the_url_is_parsed() {
         let text = "\
@@ -1451,22 +1364,18 @@ httpProxy=\\shttp://user:secret@proxy.example.test:8080\\s
             .expect("[Proxy Settings][$i] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
 
-        let endpoint = config
-            .mode
-            .endpoint_for(Scheme::Http)
+        let http = endpoint(&config.record, Scheme::Http)
             .expect("the padding spaces must not stop the URL from parsing");
-        assert_eq!(endpoint.authority(), "proxy.example.test:8080");
-        let auth = endpoint.auth.as_ref().expect("userinfo was present");
+        assert_eq!(http.authority(), "proxy.example.test:8080");
+        let auth = http.auth.as_ref().expect("userinfo was present");
         assert_eq!(auth.username(), "user");
         assert_eq!(auth.password(), Some("secret"));
         assert!(
-            config.mode.rejected().unwrap().is_empty(),
+            config.record.rejected().is_empty(),
             "nothing should have been dropped once \\s is reversed"
         );
     }
 
-    // KConfig escape sequences are reversed before a value reaches `manual_mode`. Values
-    // that still fail `ProxyEndpoint::parse` land in `rejected()` with decoded text.
     #[test]
     fn kconfig_escape_sequences_are_reversed_before_parsing() {
         enum Expectation<'a> {
@@ -1491,51 +1400,25 @@ httpProxy=\\shttp://user:secret@proxy.example.test:8080\\s
                 "weird\\qvalue with space",
                 Expectation::Rejected("weird\\qvalue with space"),
             ),
-            // The same refusal where it can be told apart from upstream's. `printable_to_string`
-            // hands the *whole* value back as written once it meets an escape it does not know,
-            // rather than keeping the conversions it had already made and the backslash it did
-            // not, the half-converted reading upstream stores. With no other escape in the
-            // value the two spellings coincide, which is why the row above cannot see the
-            // difference; here the `\s` in front is what separates them.
             (
                 "bad\\shost\\qtail",
                 Expectation::Rejected("bad\\shost\\qtail"),
             ),
-            // `\x` names a byte, so a UTF-8 sequence written one escape at a time is one
-            // character on the way out -- "Ã©" would be a different host from "é".
             (
                 "bad caf\\xc3\\xa9 host",
                 Expectation::Rejected("bad café host"),
             ),
-            // The other direction: a character KDE wrote as itself, in a value that also
-            // holds an escape. The unescaper works in bytes because `\x` names one, so the
-            // characters around the escapes have to be re-encoded rather than truncated to
-            // their low byte, "café" narrowed that way is not UTF-8 at all, and the
-            // `from_utf8_lossy` at the end turns it into a host with U+FFFD in it that
-            // matches nothing and says so nowhere.
             (
                 "bad caf\u{e9}\\shost",
                 Expectation::Rejected("bad café host"),
             ),
-            // And a byte that begins no UTF-8 sequence is the replacement character, which
-            // is what `QString::fromUtf8` puts there, not U+00FF.
             ("bad \\xff byte", Expectation::Rejected("bad \u{fffd} byte")),
-            // A lone trailing backslash names no escape at all. Upstream keeps it
-            // literally rather than dropping it or reading past the end of the value.
             ("bad host\\", Expectation::Rejected("bad host\\")),
-            // `\;` and `\,` are `.desktop` compatibility, not KConfig escapes: both
-            // characters survive, so the value cannot be smuggled through as a shorter
-            // one that happens to parse.
             (
                 "bad host\\;and\\,more",
                 Expectation::Rejected("bad host\\;and\\,more"),
             ),
-            // `\x` followed by something that is not two hex digits substitutes a literal
-            // `x` and consumes all four characters, matching upstream rather than leaving
-            // the digits behind to be read as host text.
             ("bad \\xzz byte", Expectation::Rejected("bad x byte")),
-            // The same substitution when the value ends before the second digit; the
-            // partial digit is discarded.
             ("bad host \\xA", Expectation::Rejected("bad host x")),
         ];
         for (http_proxy, expectation) in cases {
@@ -1553,20 +1436,18 @@ httpProxy={http_proxy}
 
             match expectation {
                 Expectation::Password(password) => {
-                    let endpoint = config
-                        .mode
-                        .endpoint_for(Scheme::Http)
+                    let http = endpoint(&config.record, Scheme::Http)
                         .expect("a literal backslash in the password must not break parsing");
-                    let auth = endpoint.auth.as_ref().expect("userinfo was present");
+                    let auth = http.auth.as_ref().expect("userinfo was present");
                     assert_eq!(auth.password(), Some(*password), "for {http_proxy:?}");
                 }
                 Expectation::Rejected(rejected) => {
                     assert!(
-                        config.mode.endpoint_for(Scheme::Http).is_none(),
+                        endpoint(&config.record, Scheme::Http).is_none(),
                         "for {http_proxy:?}"
                     );
                     assert_eq!(
-                        config.mode.rejected().unwrap()[0].redacted_input(),
+                        config.record.rejected()[0].redacted_input(),
                         *rejected,
                         "for {http_proxy:?}"
                     );
@@ -1575,11 +1456,6 @@ httpProxy={http_proxy}
         }
     }
 
-    // The escape table above is only worth reversing if what it produces survives the next
-    // step. `\\` and `\t` decode to bytes a `file:` URL reads as syntax (a path separator
-    // and a character to delete), so the script location is where reversing an escape and
-    // then splicing the result into a URL hands back a path KDE never wrote. Both
-    // spellings here are legal POSIX file names.
     #[test]
     fn a_decoded_escape_survives_into_the_script_url() {
         for (written, decoded) in [
@@ -1597,8 +1473,8 @@ Proxy Config Script={written}
                 .unwrap()
                 .expect("[Proxy Settings][$i] is the section");
             let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-            match &config.mode {
-                crate::ProxyMode::Pac { url, .. } => assert_eq!(
+            match config.record.effective() {
+                Effective::Pac(PacSource::Url(url)) => assert_eq!(
                     crate::util::percent_decode(url.path()),
                     decoded,
                     "for {written:?}"
@@ -1608,15 +1484,6 @@ Proxy Config Script={written}
         }
     }
 
-    // Padding around a hand-edited row is removed before the escapes are read, and the
-    // order matters: `\s` exists in KConfig so that a space the value ends with survives
-    // being written to a file, and a trim applied after the decode would take that one back
-    // off again.
-    //
-    // The script location is the only slot that can tell. `normalize_address` trims the
-    // `<scheme>Proxy` values a second time on its own, so padding there is invisible either
-    // way; `parse_script_location` escapes what it is handed instead, so a space that
-    // reached it becomes `%20` in the file name and points at a script that is not there.
     #[test]
     fn a_padded_script_row_is_trimmed_before_its_escapes_are_read() {
         let text = "\
@@ -1628,8 +1495,8 @@ Proxy Config Script  =   /home/alice/proxy.pac\\s
             .unwrap()
             .expect("[Proxy Settings] is the section");
         let config = kioslaverc::config_from_kioslaverc(&settings, |_| None).unwrap();
-        let crate::ProxyMode::Pac { url, .. } = &config.mode else {
-            panic!("ProxyType=2 is a PAC mode, got {:?}", config.mode);
+        let Effective::Pac(PacSource::Url(url)) = config.record.effective() else {
+            panic!("ProxyType=2 is a PAC script, got {:?}", config.record);
         };
         assert_eq!(
             crate::util::percent_decode(url.path()),

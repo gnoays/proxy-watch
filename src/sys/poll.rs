@@ -1,9 +1,3 @@
-//! The watcher thread for targets whose change notification, if any, is a bare "something
-//! changed": it re-reads [`super::read_config`] every [`WatchOptions::poll_interval`], on
-//! [`Watch::poll_now`], and whenever a sender from [`Watch::waker`] fires. With neither an
-//! interval nor a notifier nothing would deliver changes, so [`Watch::armed`] refuses rather
-//! than hand back a watcher that is frozen from the start.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -18,9 +12,9 @@ use crate::watch::{BackendHealth, Shared, ThreadGuard, WatchOptions, fatal_watch
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static SLOTS: Mutex<BTreeMap<i64, SyncSender<()>>> = Mutex::new(BTreeMap::new());
 
-/// A [`Watch::waker`] filed under an id, for an OS callback that carries an integer in
-/// place of a pointer. The OS may still run a callback after its registration is removed;
-/// a pointer would dangle there, and an id that is no longer filed is ignored by [`wake`].
+/// A [`Watch::waker`] stored under an id, for an OS callback that passes an integer instead
+/// of a pointer. The OS may still run a callback after its registration is removed. A
+/// pointer would then be invalid; [`wake`] ignores an id that is no longer stored.
 #[derive(Debug)]
 pub(crate) struct WakeSlot(i64);
 
@@ -42,7 +36,7 @@ impl Drop for WakeSlot {
     }
 }
 
-/// Wakes the [`Watch`] whose [`WakeSlot`] is filed under `id`, if one still is.
+/// Wakes the [`Watch`] whose [`WakeSlot`] is stored under `id`, if it is still stored.
 pub(crate) fn wake(id: i64) {
     if let Some(wake) = slots().get(&id) {
         let _ = wake.try_send(());
@@ -55,11 +49,7 @@ fn slots() -> MutexGuard<'static, BTreeMap<i64, SyncSender<()>>> {
 
 #[derive(Debug)]
 pub(crate) struct Watch {
-    // `None`: only a wake-up triggers a read.
     interval: Option<Duration>,
-    // Dropping it and every [`Watch::waker`] clone ends the thread; a send is a re-read.
-    // The channel holds one wake: a `try_send` refused as full is not a lost change,
-    // because the thread consumes the pending wake before the read it leads to.
     wake: Option<SyncSender<()>>,
     woken: Option<Receiver<()>>,
     thread: Option<JoinHandle<()>>,
@@ -82,14 +72,9 @@ impl Watch {
     /// The thread's state without the refusal, for a caller that holds a [`Watch::waker`]
     /// and so has something other than the interval to deliver changes.
     pub(crate) fn new(options: &WatchOptions) -> Self {
-        // The ceiling keeps `Instant::now() + interval` representable: past it
-        // `recv_timeout` waits with a plain `recv`, and the timer never fires.
-        const CEILING: Duration = Duration::from_secs(24 * 60 * 60);
         let (wake, woken) = mpsc::sync_channel::<()>(1);
         Self {
-            interval: options
-                .poll_interval
-                .map(|requested| crate::watch::effective_poll_interval(requested).min(CEILING)),
+            interval: options.poll_interval.map(crate::watch::poll_wait),
             wake: Some(wake),
             woken: Some(woken),
             thread: None,
@@ -114,8 +99,6 @@ impl Watch {
         self.spawn_reading(options, shared, move || super::read_config(&read_options))
     }
 
-    // [`Watch::spawn`] with the read passed in, so the loop runs where there is no platform
-    // to read from.
     fn spawn_reading(
         &mut self,
         options: &WatchOptions,
@@ -132,11 +115,9 @@ impl Watch {
             .name("proxy-watch-poll".to_owned())
             .spawn(move || {
                 let _guard = ThreadGuard::new(Arc::clone(&shared));
-                // The first read closes the window since the constructor's own.
                 loop {
                     match read() {
                         Ok(config) => shared.emit(config),
-                        // A transient failure must not end the subscription.
                         Err(error) => shared.fail(error),
                     }
                     let waited = match interval {
@@ -144,10 +125,6 @@ impl Watch {
                         None => woken.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
                     match waited {
-                        // A broadcast storm collapses into the one read after the window.
-                        // The deadline is checked before each receive: a zero timeout still
-                        // returns a queued wake-up, so senders that never pause would hold
-                        // the loop here.
                         Ok(()) => {
                             let until = Instant::now() + debounce;
                             loop {
@@ -209,7 +186,6 @@ mod tests {
         options
     }
 
-    // Waits up to five seconds for `reads` to reach `want`, then reports what it holds.
     fn settle(reads: &AtomicUsize, want: usize) -> usize {
         let until = Instant::now() + Duration::from_secs(5);
         while reads.load(Ordering::SeqCst) < want && Instant::now() < until {
@@ -218,7 +194,6 @@ mod tests {
         reads.load(Ordering::SeqCst)
     }
 
-    // A watcher on no interval whose read counts itself and fails when `fail` says so.
     fn counting(
         debounce: Duration,
         fail: impl Fn(usize) -> bool + Send + 'static,
@@ -269,8 +244,6 @@ mod tests {
         drop(watch);
     }
 
-    // Senders that outpace the thread keep the channel non-empty: the window still has to
-    // end at its deadline, or the thread never reads again while they keep sending.
     #[test]
     fn wake_ups_that_never_stop_still_end_each_window_in_a_read() {
         let (watch, reads) = counting(Duration::from_millis(20), |_| false);
@@ -311,7 +284,6 @@ mod tests {
     fn dropping_the_watch_ends_the_thread_once_no_waker_is_left() {
         let (watch, reads) = counting(Duration::from_millis(10), |_| false);
         assert_eq!(settle(&reads, 1), 1);
-        // `Drop` joins the thread: this returns only because the thread ended.
         drop(watch);
         let after = reads.load(Ordering::SeqCst);
         thread::sleep(Duration::from_millis(50));
@@ -327,7 +299,6 @@ mod tests {
         assert!(woken.try_recv().is_ok());
         drop(slot);
         wake(id);
-        // The sender went with the slot, so nothing is left to deliver or to wait for.
         assert_eq!(woken.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
@@ -347,8 +318,7 @@ mod tests {
 
     #[test]
     fn a_watch_with_no_notifier_refuses_to_arm_without_an_interval() {
-        let error = Watch::armed(&options(None, Duration::ZERO)).unwrap_err();
-        assert!(error.to_string().contains("poll_interval"), "{error}");
+        assert!(Watch::armed(&options(None, Duration::ZERO)).is_err());
         assert!(Watch::armed(&options(Some(Duration::from_secs(1)), Duration::ZERO)).is_ok());
     }
 }

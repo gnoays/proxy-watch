@@ -1,77 +1,3 @@
-//! The macOS failure path, driven for real: what happens when `configd` never answers.
-//!
-//! # What this file closes
-//!
-//! This file is the only thing that executes the retry that runs when `configd` is
-//! unreachable. `tests/mac_watch.rs` covers the opposite case: it *insists* construction
-//! succeeds, so without a way to make `configd` unreachable on demand, the whole degraded
-//! path, including the choice to place the retry in `create_store` (`src/sys/mac/mod.rs`)
-//! itself rather than only in the later registration step, rests on nothing but a reading
-//! of Apple's documentation and Chromium's `network_config_watcher_apple.cc`.
-//!
-//! A `sandbox-exec` profile that denies the `mach-lookup` of
-//! `com.apple.SystemConfiguration.configd` makes `SCDynamicStoreCreateWithOptions`
-//! return NULL, the mechanism behind anthropics/claude-code issue #42857 (same API,
-//! same crate family: `system-configuration` 0.6 panicked on the NULL, 0.7 returns
-//! `None`). It does not depend on SIP, which matters because GitHub's macOS runners run
-//! with SIP **disabled** (actions/runner-images #8162), and that same fact is
-//! what rules out the `DYLD_INSERT_LIBRARIES` alternative. The identical test binary
-//! answers `Some` unsandboxed and `None` under the profile on one runner in one CI run;
-//! the control described below is what puts both lines in the same log.
-//!
-//! # What it can prove, and what it structurally cannot
-//!
-//! The deny is applied at `exec` and covers the whole process for its whole life, so the
-//! only shape this can produce is *`configd` was never reachable*. Under that shape
-//! [`ProxyWatcher::with_options`] runs `Watch::armed` → `sys::read_config` → `spawn`, and
-//! `read_config`'s `create_store` fails first, so what these tests reach is
-//! `create_store`'s retry loop, its budget, and the rule that exhausting the retries is
-//! fatal to the constructor.
-//!
-//! Two things stay out of reach, and no assertion below pretends otherwise:
-//!
-//! * **Recovery** (fail, then succeed on a later attempt). The profile cannot be lifted
-//!   mid-process, so only exhaustion is observable, never the retry *working*.
-//! * **`Registration::new`'s degrade branch**: the case where, with a
-//!   `poll_interval` set, construction should degrade and show that in `health()`. That
-//!   branch is the `WatchFailSoft::Degraded` arm of `Registration::new`, which runs on the
-//!   thread `spawn` starts, and this scenario never reaches it. (`establish_store`, which
-//!   `Registration::new` calls, only retries and returns a `Result`; it has no degrade
-//!   concept of its own.) That is not a shortcoming
-//!   of the sandbox; it is the same asymmetry showing up as a *runtime* fact rather than
-//!   a reading of the source: when `configd` is down from the start, the registration
-//!   retry is unreachable in the very situation it was written for, which is why
-//!   `create_store` carries the same retry.
-//!   [`exhausting_the_retries_is_fatal_even_with_a_poll_interval_configured`] is what
-//!   pins that down.
-//!
-//! # How these are gated, and why not with `#[ignore]`
-//!
-//! The other "does not run by default" tests here are `#[ignore]`, but that convention
-//! means something specific (*"touches the real machine or its network, so CI is the only
-//! safe place to run it"*), and CI therefore passes `--include-ignored` on its unit-test
-//! step and its three integration-test steps (the macOS one included). These tests are the
-//! case that convention's own note in `.github/workflows/ci.yml` warned about: they must
-//! **not** run in the ordinary macOS test step, because outside the sandbox their
-//! assertions are false. `#[ignore]` would not exclude them there, and using it anyway
-//! would give that convention a second, incompatible meaning without distinguishing the
-//! two.
-//!
-//! So the gate is an environment variable, `PROXY_WATCH_EXPECT_CONFIGD_DENIED`, set only
-//! by a dedicated sandboxed CI step (`.github/workflows/ci.yml` has one, and
-//! `.github/workflows/mac-tests.yml` carries the same one so that a dispatch aimed at
-//! the macOS backend measures this path instead of printing `SKIPPED` at it):
-//!
-//! * **unset**: an ordinary `cargo test`, on a developer's Mac or in the normal CI step:
-//!   nothing is asserted. [`sc_dynamic_store_build_reports_whether_configd_is_reachable`]
-//!   still makes its one call and prints the result, because that outcome is the
-//!   experiment's **control**: "`None` under the sandbox" proves nothing unless the same
-//!   call is known to return `Some` on the same runner without it. Both lines land in the
-//!   same CI log, and reading them together is the actual evidence.
-//! * **set**: under `sandbox-exec` with the configd deny profile: everything is
-//!   asserted.
-//!
-//! Run either way with `--nocapture` to see the printed lines.
 #![cfg(target_os = "macos")]
 
 use std::env;
@@ -80,37 +6,16 @@ use std::time::{Duration, Instant};
 use proxy_watch::{Error, ProxyWatcher, WatchOptions};
 use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 
-/// Set by the two sandboxed CI steps (`.github/workflows/ci.yml`'s and the one
-/// `.github/workflows/mac-tests.yml` carries from it) and by nothing else.
 const EXPECT_DENIED: &str = "PROXY_WATCH_EXPECT_CONFIGD_DENIED";
 
-/// Distinct from the crate's own `STORE_NAME` (`src/sys/mac/mod.rs`), so a session
-/// visible in `configd`'s state while this test runs is never mistaken for the crate's.
 const SMOKE_STORE_NAME: &str = "proxy-watch-configd-smoke";
 
-/// Whether the caller claims to have arranged for `configd` to be unreachable.
-///
-/// Everything below is an assertion when this is true and an observation when it is
-/// false; see the module doc's gating section.
 fn configd_is_denied() -> bool {
     env::var_os(EXPECT_DENIED).is_some()
 }
 
-// --------------------------------------------------------------------------------
-// the premise
-// --------------------------------------------------------------------------------
-
-/// Call `SCDynamicStoreCreateWithOptions` once and report what came back.
-///
-/// Does not go through [`ProxyWatcher`]: this is the one test whose failure must mean "the
-/// sandbox did not do what we expected on this runner" and can never mean "our retry logic
-/// misbehaved". Every other test in this file is meaningless if this one's premise does not
-/// hold, so it is kept as bare as possible.
 #[test]
 fn sc_dynamic_store_build_reports_whether_configd_is_reachable() {
-    // Nothing but the one FFI call under test happens before this line: whatever else a
-    // `ProxyWatcher` would do (notification keys, a run loop thread, a first read) could
-    // fail for its own reasons and confuse the result.
     let store = SCDynamicStoreBuilder::new(SMOKE_STORE_NAME).build();
     let outcome = if store.is_some() { "Some" } else { "None" };
 
@@ -141,50 +46,16 @@ fn sc_dynamic_store_build_reports_whether_configd_is_reachable() {
     );
 }
 
-// --------------------------------------------------------------------------------
-// what the premise enables: the retry loop, executed
-// --------------------------------------------------------------------------------
-
-/// Chromium's `kMaxRetry`, mirrored by `src/sys/mac/notify.rs`'s
-/// `REGISTRATION_MAX_RETRIES`, private to the crate, restated here because checking it from
-/// the outside is what this file is for.
 const EXPECTED_MAX_RETRIES: u32 = 5;
 
-/// Chromium's `kRetryInterval`, mirrored by `REGISTRATION_RETRY_INTERVAL`.
 const EXPECTED_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The floor the elapsed time must clear to prove the loop slept between attempts rather
-/// than failing straight through.
-///
-/// `create_store` sleeps `EXPECTED_RETRY_INTERVAL` before each of its
-/// `EXPECTED_MAX_RETRIES` retries, so the true floor is five seconds and `thread::sleep`
-/// guarantees *at least* its argument. The 10% of slack is not for the sleeps; it is so
-/// that a future change to either constant does not have to be mirrored here to the
-/// millisecond for this assertion to keep meaning "it retried" rather than "it matched an
-/// arithmetic identity".
 const MIN_ELAPSED: Duration = Duration::from_millis(
     EXPECTED_RETRY_INTERVAL.as_millis() as u64 * EXPECTED_MAX_RETRIES as u64 * 9 / 10,
 );
 
-/// A ceiling a correct implementation cannot reach, so a retry loop that never terminates
-/// fails as an ordinary assertion instead of as a CI timeout.
 const MAX_ELAPSED: Duration = Duration::from_secs(30);
 
-/// The core claim of this file: with `configd` unreachable, `create_store` retries against
-/// the real API, spends its real budget, and then fails the constructor.
-///
-/// Three separate things are checked, because each is otherwise only a claim in
-/// documentation:
-///
-/// 1. **that it fails at all**: `SCDynamicStoreCreateWithOptions` returning NULL
-///    does surface as an `Err`, rather than as the panic `system-configuration` 0.6 would
-///    have produced, or as a hang;
-/// 2. **that it is the right failure**: `Error::Io` carrying `create_store`'s own
-///    context, not some later step failing for an unrelated reason;
-/// 3. **that the loop ran**: the elapsed time clears [`MIN_ELAPSED`], which is
-///    what distinguishes "retried five times a second apart" from "returned the error on
-///    the first attempt". Without this, the first two assertions would pass just as
-///    happily against an implementation with no retry at all.
 #[test]
 fn the_create_store_retry_loop_spends_its_full_budget_before_giving_up() {
     if !configd_is_denied() {
@@ -248,17 +119,6 @@ fn the_create_store_retry_loop_spends_its_full_budget_before_giving_up() {
     );
 }
 
-/// The fail-soft policy's read-side rule, observed rather than reasoned about:
-/// exhausting the retries is fatal to the constructor **even when a `poll_interval` is
-/// configured**, because there is no initial snapshot to hand a degraded watcher.
-///
-/// This is what keeps the claim that, with a `poll_interval` set, construction should
-/// degrade and show that in `health()`, from being written into this file as though the
-/// sandbox had verified it.
-/// It has not, and cannot: the degrade branch lives in `Registration::new`,
-/// reached from `spawn`, which runs *after* `read_config`, so with `configd` down from
-/// the start it is unreachable by construction. See the module doc's "what it
-/// structurally cannot" section.
 #[test]
 fn exhausting_the_retries_is_fatal_even_with_a_poll_interval_configured() {
     if !configd_is_denied() {
@@ -269,9 +129,6 @@ fn exhausting_the_retries_is_fatal_even_with_a_poll_interval_configured() {
         return;
     }
 
-    // Short enough that a watcher which *did* come up degraded would be visibly polling
-    // rather than idle, so the fatal outcome below cannot be mistaken for "the option was
-    // ignored".
     let options = WatchOptions::new().with_poll_interval(Some(Duration::from_millis(200)));
 
     let error = ProxyWatcher::with_options(options).expect_err(

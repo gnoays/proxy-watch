@@ -70,13 +70,9 @@ fn run_audit_tests() -> ExitCode {
     }
 }
 
-// d8 stamps its own version into the dex, so the check holds only against this one.
 const BUILD_TOOLS: &str = "36.1.0";
 const PLATFORM: &str = "android-36";
 
-// Compiles `ProxyChangeReceiver.java` with `javac` from `PATH`, against `android.jar` from
-// `$ANDROID_HOME`, and dexes it with that SDK's `d8`, then
-// writes `receiver.dex` next to it, or with `check` compares against the committed one.
 fn android_dex(check: bool) -> ExitCode {
     match build_dex() {
         Ok(built) => {
@@ -134,8 +130,6 @@ fn build_dex() -> Result<Vec<u8>, String> {
         .arg("-d")
         .arg(&classes)
         .arg(repo().join("src/sys/android/ProxyChangeReceiver.java")))?;
-    // Every class `javac` wrote, sorted, so an inner or anonymous class added to the Java
-    // reaches the dex instead of being left out on both sides of the comparison alike.
     let mut compiled: Vec<_> = std::fs::read_dir(classes.join("proxywatch"))
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
@@ -152,8 +146,6 @@ fn build_dex() -> Result<Vec<u8>, String> {
     std::fs::read(dex.join("classes.dex")).map_err(|e| e.to_string())
 }
 
-// The desktop targets a binding artifact is built for: x86-64 and AArch64 on each desktop
-// OS, the targets `bindings/shared/Cargo.toml` builds QuickJS for.
 const DESKTOP: [&str; 6] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -162,24 +154,10 @@ const DESKTOP: [&str; 6] = [
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 ];
-// Linux with musl (Alpine and other distroless images); QuickJS is built there too.
 const MUSL: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
-// 32-bit ARM Linux with glibc (Raspberry Pi OS and other ARMv7 boards), for Node and Python;
-// QuickJS is built there too.
 const ARMV7: [&str; 1] = ["armv7-unknown-linux-gnueabihf"];
-// The C ABI also has `pw_android_init`, so an Android app can link it.
 const ANDROID: [&str; 2] = ["aarch64-linux-android", "x86_64-linux-android"];
 
-// Renders `bindings/about.toml` through `bindings/about.hbs` with `cargo about`, narrowed to
-// the crates the artifact links, followed by the Rust standard library's section for the
-// target and, on Android, the NDK's start file, into
-// `target/third-party-licenses/<binding>-<target>.txt`: the notice an artifact for that
-// binding and target ships beside `LICENSE-MIT` and `LICENSE-APACHE`. Fails on a license
-// outside `accepted` and on a license text left with a template placeholder for its holder,
-// which is what a crate without a readable license file, or a clarified text whose checksum
-// moved, renders to. Offline, so the texts are
-// the ones in the downloaded crates and nothing depends on a remote service; the crates
-// are fetched first.
 fn third_party_licenses() -> ExitCode {
     let out = repo().join("target/third-party-licenses");
     let result = run(Command::new(env!("CARGO"))
@@ -205,25 +183,24 @@ fn third_party_licenses() -> ExitCode {
     exit(result)
 }
 
-// Crates that ship no license file while their repository has one, which `cargo about` reads
-// offline from nowhere. The repository's file is kept in `bindings/licenses/`, byte for byte as
-// the commit the crate's `.cargo_vcs_info.json` names holds it, and stands in for the
-// placeholder text. Each is pinned to a version: another release of the crate renders the
-// placeholder again and fails below until its file is read. The last field is the upstream
-// file's git blob id, which a test holds the kept copy to.
-const UPSTREAM_LICENSES: [(&str, &str, &str, &str); 2] = [
-    // napi-rs/napi-rs `LICENSE` at the commit both crates name.
+const UPSTREAM_LICENSES: [(&str, &str, &str, &str); 3] = [
     (
         "napi",
-        "3.14.0",
+        "3.16.2",
         "napi-rs-LICENSE",
         "7fe7e35eff46457f65a4e30a717fada632de9e03",
     ),
     (
         "napi-sys",
-        "3.4.0",
+        "3.4.1",
         "napi-rs-LICENSE",
         "7fe7e35eff46457f65a4e30a717fada632de9e03",
+    ),
+    (
+        "jni",
+        "0.22.4",
+        "jni-rs-LICENSE-MIT",
+        "74323882c4eeb6ce9f75f1f3269d212038f394d2",
     ),
 ];
 
@@ -235,7 +212,6 @@ fn render_notice(binding: &str, target: &str, path: &Path) -> Result<(), String>
             "generate",
             "--offline",
             "--locked",
-            // Fails on a clarification it cannot apply instead of warning and going on.
             "--fail",
             "--manifest-path",
         ])
@@ -248,8 +224,6 @@ fn render_notice(binding: &str, target: &str, path: &Path) -> Result<(), String>
     .map_err(|error| {
         format!("{error}\n(`cargo install --locked cargo-about --features cli` installs it)")
     })?;
-    // `cargo about` writes its unfiltered output to `path`; a failure past this point removes it
-    // so no unchecked notice is left where a packaging step would pick it up.
     let finished = finish_notice(binding, target, path, &bindings);
     if finished.is_err() {
         let _ = std::fs::remove_file(path);
@@ -268,10 +242,6 @@ fn finish_notice(binding: &str, target: &str, path: &Path, bindings: &Path) -> R
         texts.push((name, version, text));
     }
     notice = linked::fill(&notice, &texts)?;
-    // `cargo about` quotes the canonical text of a license it finds no file for, with the
-    // template's placeholders where the holder would be. The standard library's section is
-    // appended after the check: it quotes the release's templates as shipped, beside the
-    // holders the release lists.
     if let Some(placeholder) = ["<year>", "<copyright holders>", "<owner>"]
         .into_iter()
         .find(|placeholder| notice.contains(placeholder))

@@ -1,24 +1,10 @@
 name: Release
 
-# A tag `vX.Y.Z` pushed to the public repository is the release. This workflow checks
-# that the tag, the manifest and the changelog agree, publishes the crate through
-# crates.io Trusted Publishing, and then creates the GitHub Release the changelog's
-# version link points at. Three jobs, so a failure in one is a failure in a named
-# place: nothing is published when the check fails, and a release page that failed to
-# appear after a successful publish is re-created by hand with `gh release create`
-# rather than by re-running a publish that would refuse the existing version.
-#
-# Trusted Publishing needs a one-time setup on crates.io (Settings → Trusted
-# Publishing on the crate): repository owner and name, workflow file `release.yml`,
-# environment `crates-io`. No long-lived token is stored anywhere in GitHub.
-
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
-# Each job raises what it needs: `id-token` for the crates.io exchange, `contents:
-# write` for the release page. The default stays at the floor.
 permissions:
   contents: read
 
@@ -26,48 +12,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # --- verify -------------------------------------------------------------------
-  # Everything that can refuse the release before anything irreversible happens.
   verify:
     name: tag, manifest and changelog agree
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read # `gh run list`
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # `merge-base` needs main's history
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - name: Install GLib development headers
-        # The default features include `linux-gnome`, and the verification build in
-        # `cargo publish` compiles the crate on this runner.
-        run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev
 
-      - name: The tag is on main, and CI passed there
-        # A tag can name any commit. Only a commit on `main` that the CI workflow has
-        # already accepted is released; CI runs on every push to `main`, so the run
-        # exists unless a later push cancelled it; re-run CI by hand in that case, with
-        # every job. A dispatch can run one job and skip the rest, and GitHub still calls
-        # the run a success, so only a push run or a dispatch titled `CI (all, all)`
-        # counts here.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_REF_NAME is not on main"
-            exit 1
-          fi
-          runs=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success \
-            --json event,displayTitle \
-            --jq '[.[] | select(.event == "push" or .displayTitle == "CI (all, all)")] | length')
-          if [ "$runs" -lt 1 ]; then
-            echo "::error::no successful CI run for $GITHUB_SHA"
-            exit 1
-          fi
+      - uses: ./.github/actions/release-gate
 
       - name: The tag names the manifest version
         run: |
@@ -95,7 +54,6 @@ jobs:
       - name: cargo publish --dry-run
         run: cargo publish --locked --dry-run
 
-  # --- publish ------------------------------------------------------------------
   publish:
     name: crates.io
     needs: verify
@@ -106,21 +64,16 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - name: Install GLib development headers
-        run: sudo apt-get update && sudo apt-get install -y libglib2.0-dev
-      - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: cargo publish
         run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
-  # --- release ------------------------------------------------------------------
-  # The notes are the changelog section for this version, verbatim: the heading line
-  # and the link-reference lines dropped, everything up to the next `## ` kept.
   release:
     name: GitHub Release
     needs: publish
@@ -129,23 +82,17 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cut the notes out of the changelog
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '
-            index($0, "## [" v "] - ") == 1 { inside = 1; next }
-            inside && index($0, "## ") == 1   { exit }
-            inside && /^\[[0-9.]+\]: /        { next }
-            inside                            { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          test -s "$RUNNER_TEMP/notes.md"
-          cat "$RUNNER_TEMP/notes.md"
+      - uses: ./.github/actions/changelog-notes
+        id: notes
+        with:
+          changelog: CHANGELOG.md
+          tag-prefix: v
       - name: gh release create
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ steps.notes.outputs.path }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+            --notes-file "$NOTES"
