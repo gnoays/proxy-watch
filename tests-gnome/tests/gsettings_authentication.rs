@@ -25,17 +25,12 @@ mod support;
 
 use std::fs;
 
-use proxy_watch::{ProxyConfigSource, Scheme};
+use proxy_watch::{ProxyConfigSource, ProxyEntry, Scheme};
 
 use support::skip_or_fail;
 
 const SCHEMA: &str = "org.gnome.system.proxy";
 
-// Byte for byte what `gsettings set` writes here with the same two environment variables,
-// which is the only way to be sure of the group names: the keyfile backend does not spell
-// them out of the schema id, and a group it does not recognise is silently no store at all;
-// every key reads back at its schema default and the fixture looks like an empty machine.
-// Values are in `GVariant` text form, so `true` is a `b` and `'alice'` an `s`.
 const STORE: &str = "[system/proxy]\n\
                      mode='manual'\n\
                      \n\
@@ -57,7 +52,6 @@ fn the_http_child_is_where_the_authentication_keys_are_read_from() {
     unsafe {
         std::env::set_var("GSETTINGS_BACKEND", "keyfile");
         std::env::set_var("XDG_CONFIG_HOME", &root);
-        // No `kioslaverc` is written beside it, so GNOME is the only store here.
         std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
     }
 
@@ -75,14 +69,16 @@ fn the_http_child_is_where_the_authentication_keys_are_read_from() {
     let config = proxy_watch::read().expect("reading the configuration");
     let gnome = config
         .source(ProxyConfigSource::GSettings)
+        .and_then(|record| record.effective().manual())
         .unwrap_or_else(|| {
             panic!(
-                "the fixture store is the GNOME source: {:?}",
+                "the fixture store is the GNOME source with static proxies: {:?}",
                 config.sources
             )
         });
     let http = gnome
-        .endpoint_for(Scheme::Http)
+        .entry_for(Scheme::Http)
+        .and_then(ProxyEntry::endpoint)
         .expect("`mode='manual'` with a host on the `http` child is an endpoint");
     let _ = fs::remove_dir_all(&root);
 
@@ -92,6 +88,5 @@ fn the_http_child_is_where_the_authentication_keys_are_read_from() {
         .as_ref()
         .expect("`use-authentication` is set, so the endpoint carries the user");
     assert_eq!(auth.username(), "alice");
-    // Not read at all: see `gnome::READ_AUTHENTICATION_PASSWORD`.
     assert_eq!(auth.password(), None);
 }

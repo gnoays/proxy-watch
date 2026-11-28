@@ -36,7 +36,7 @@ use std::process::Command;
 
 use gio::prelude::*;
 
-use proxy_watch::{ProxyConfigSource, ProxyMode};
+use proxy_watch::{Effective, ProxyConfigSource, SourceRecord};
 
 use support::skip_or_fail;
 
@@ -44,7 +44,7 @@ const SCHEMA: &str = "org.gnome.system.proxy";
 
 /// The key the administrator default is put on. Not `mode`: moving that away from `none`
 /// would make the store configured through `configured_mode`'s own `!mode.is_direct()`
-/// arm, and the question under test would never be reached.
+/// arm, and the question under test would not be reached.
 const KEY: &str = "ignore-hosts";
 
 /// The schema's dconf path is the GConf-era `/system/proxy/`, not `/org/gnome/…`.
@@ -63,8 +63,6 @@ fn an_administrator_default_nobody_wrote_is_a_configured_source() {
     // when its engine is first used, so a later write would not be read at all.
     unsafe {
         std::env::set_var("DCONF_PROFILE", &profile);
-        // A private user database, and no `kioslaverc` beside it, so nothing on this
-        // machine reaches the answer.
         std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
         std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
     }
@@ -79,9 +77,6 @@ fn an_administrator_default_nobody_wrote_is_a_configured_source() {
         return;
     };
 
-    // The fixture's own four properties, in the order `was_written` asks its questions
-    // plus the one `configured_mode` asks first. If any of these stops holding, the
-    // assertion below would be measuring a different question.
     let settings = gio::Settings::new(SCHEMA);
     assert!(
         settings.user_value(KEY).is_none(),
@@ -106,8 +101,10 @@ fn an_administrator_default_nobody_wrote_is_a_configured_source() {
 
     let config = proxy_watch::read().expect("reading a GSettings tree with a site default");
     assert_eq!(
-        config.source(ProxyConfigSource::GSettings),
-        Some(&ProxyMode::Direct),
+        config
+            .source(ProxyConfigSource::GSettings)
+            .map(SourceRecord::effective),
+        Some(Effective::Direct),
         "a site default is somebody's decision, not the schema speaking: {:?}",
         config.sources
     );
@@ -120,8 +117,6 @@ fn an_administrator_default_nobody_wrote_is_a_configured_source() {
 fn compile_the_administrator_profile(root: &Path) -> Option<std::path::PathBuf> {
     let keyfiles = root.join("db.d");
     std::fs::create_dir_all(&keyfiles).expect("creating the fixture directory");
-    // No `locks/` directory at all: the lock is the other test's subject, and its presence
-    // here would let the second question answer in place of the third.
     std::fs::write(
         keyfiles.join("00-proxy"),
         format!("[{DCONF_PATH}]\n{KEY}=['corp.example']\n"),
@@ -149,8 +144,6 @@ fn compile_the_administrator_profile(root: &Path) -> Option<std::path::PathBuf> 
     );
 
     let profile = root.join("profile");
-    // `user-db:` first and writable, so nothing here is locked and the store as a whole
-    // stays writable.
     std::fs::write(
         &profile,
         format!("user-db:user\nfile-db:{}\n", database.display()),

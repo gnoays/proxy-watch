@@ -2,7 +2,7 @@
 //!
 //! `gnome::subscribe` connects two signals to every schema it watches, and the second one
 //! carries a case the first cannot: GLib's `g_settings_real_writable_change_event` emits
-//! `writable-changed` alone and never `changed`, so an administrator locking a key whose
+//! `writable-changed` alone and not `changed`, so an administrator locking a key whose
 //! value does not move is a change to what this crate reports and no change at all to
 //! `changed`.
 //!
@@ -12,7 +12,7 @@
 //!
 //! This file is the only thing holding the `connect_writable_changed` half of `subscribe`.
 //! `tests-gnome/tests/gsettings_lock.rs` covers the *reading* of a lock, but it builds its fixture
-//! before the watcher exists, so the subscription never has to notice one arriving.
+//! before the watcher exists, so the subscription does not have to notice one arriving.
 //!
 //! The lock here is not dconf's. dconf reads `DCONF_PROFILE` once, when its engine is first
 //! used, so a profile cannot gain a lock mid-process. GLib's keyfile backend takes
@@ -36,7 +36,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use proxy_watch::{ProxyConfigSource, ProxyMode, ProxyWatcher, WatchEvent};
+use proxy_watch::{Effective, ProxyConfigSource, ProxyWatcher, SourceRecord, WatchEvent};
 
 use support::{Next, expect_config, next, nothing_within, skip_or_fail};
 
@@ -47,9 +47,6 @@ fn a_lock_that_moves_no_value_still_wakes_the_watcher() {
     let root = std::env::temp_dir().join(format!("proxy-watch-writable-{}", std::process::id()));
     let store = root.join("glib-2.0/settings");
     fs::create_dir_all(&store).expect("creating the fixture directory");
-    // An empty store, i.e. nothing written: every key stands at the schema default, so
-    // `was_written`'s first and third questions both answer no and only the second one,
-    // the writability this test moves, is left to answer.
     fs::write(store.join("keyfile"), "").expect("writing the empty keyfile store");
 
     // SAFETY: this is the only test in this binary and the only write to the environment
@@ -57,7 +54,6 @@ fn a_lock_that_moves_no_value_still_wakes_the_watcher() {
     unsafe {
         std::env::set_var("GSETTINGS_BACKEND", "keyfile");
         std::env::set_var("XDG_CONFIG_HOME", &root);
-        // No `kioslaverc` is written beside it, so GNOME is the only store here.
         std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
     }
 
@@ -81,31 +77,24 @@ fn a_lock_that_moves_no_value_still_wakes_the_watcher() {
         initial.sources
     );
 
-    // Let the constructor's own trailing re-read land before anything moves. `Watch::spawn`
-    // queues one wake after the subscription goes live, to cover the window between the
-    // constructor's read and it; a change made before the coordinator has drained that wake
-    // would be picked up by the re-read it schedules, and the subscription under test would
-    // never have to fire. Without this wait the assertion below passes even with the
-    // `connect_writable_changed` half of `subscribe` deleted.
     assert!(
         nothing_within(&mut watcher, Duration::from_secs(1)),
         "a store nobody has touched must not produce a second snapshot"
     );
 
-    // The lock. No value moves (the store is still empty and still readable), so `changed`
-    // has nothing to say and only `writable-changed` fires.
     fs::set_permissions(&store, fs::Permissions::from_mode(0o555))
         .expect("making the settings directory read-only");
 
-    // Iterating this thread's main context is part of the fixture rather than a workaround
-    // for the crate. `ProxyWatcher::with_options` reads before it subscribes, so the first
-    // `GSettings` in the process is built here, on the test thread, and the keyfile
-    // backend's `GFileMonitor` over the settings directory is attached to *this* thread's
-    // default context, which a test that only blocks on the watcher never iterates.
-    // Without this loop the wake never arrives. dconf has no such affinity, its
-    // change source being a GDBus subscription on GLib's own worker thread, so nothing here
-    // stands in for work the crate would otherwise do: the last hop, from the backend to
-    // `writable-changed` on the watcher thread's own `GSettings`, is the crate's either way.
+    let probe = store.join("probe");
+    if fs::File::create(&probe).is_ok() {
+        eprintln!("SKIPPED: running with enough privilege to ignore 0o555 (root?)");
+        let _ = fs::remove_file(&probe);
+        let _ = fs::set_permissions(&store, fs::Permissions::from_mode(0o755));
+        drop(watcher);
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
     let context = gio::glib::MainContext::default();
     let deadline = Instant::now() + Duration::from_secs(10);
     let locked = loop {
@@ -118,11 +107,12 @@ fn a_lock_that_moves_no_value_still_wakes_the_watcher() {
             ),
         }
     };
-    // Writable again first, so a failing assertion still leaves a removable directory.
     let _ = fs::set_permissions(&store, fs::Permissions::from_mode(0o755));
     assert_eq!(
-        locked.source(ProxyConfigSource::GSettings),
-        Some(&ProxyMode::Direct),
+        locked
+            .source(ProxyConfigSource::GSettings)
+            .map(SourceRecord::effective),
+        Some(Effective::Direct),
         "a store nobody can write is a decision somebody made, and the watcher has to \
          publish it: {:?}",
         locked.sources
