@@ -183,7 +183,7 @@ fn third_party_licenses() -> ExitCode {
     exit(result)
 }
 
-const UPSTREAM_LICENSES: [(&str, &str, &str, &str); 2] = [
+const UPSTREAM_LICENSES: [(&str, &str, &str, &str); 3] = [
     (
         "napi",
         "3.16.2",
@@ -195,6 +195,12 @@ const UPSTREAM_LICENSES: [(&str, &str, &str, &str); 2] = [
         "3.4.1",
         "napi-rs-LICENSE",
         "7fe7e35eff46457f65a4e30a717fada632de9e03",
+    ),
+    (
+        "jni",
+        "0.22.4",
+        "jni-rs-LICENSE-MIT",
+        "74323882c4eeb6ce9f75f1f3269d212038f394d2",
     ),
 ];
 
