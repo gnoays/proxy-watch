@@ -171,10 +171,12 @@ jobs:
             c=$(echo /tmp/proxy-watch-c-*-x86_64-unknown-linux-musl)
             cc -I"$c/include" /tests/smoke.c "$c/lib/libproxy_watch_c.a" $(cat "$c/lib/native-static-libs.txt") -o /tmp/smoke-static && /tmp/smoke-static
             cc -I"$c/include" /tests/smoke.c -L"$c/lib" -lproxy_watch_c -Wl,-rpath,"$c/lib" -o /tmp/smoke-shared && /tmp/smoke-shared'
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm
       - name: ARMv7, under QEMU
         run: |
           set -euo pipefail
-          sudo apt-get install -y -q qemu-user-static > /dev/null
           docker run --rm --platform linux/arm/v7 -e NODE_OPTIONS=--max-old-space-size=512 -v "$PWD/dist:/dist:ro" node:22-bookworm-slim sh -c '
             set -e; mkdir /e2e && cd /e2e && npm init -y > /dev/null
             npm install --omit=optional /dist/proxy-watch-0*.tgz /dist/proxy-watch-linux-arm-gnueabihf-*.tgz
