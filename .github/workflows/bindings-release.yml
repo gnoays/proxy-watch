@@ -1,29 +1,5 @@
 name: Bindings release
 
-# Builds the Node, Python and C bindings for every target they ship on, checks each
-# artifact on a machine that can load it, and (for a tag `bindings-vX.Y.Z` pushed to the
-# public repository) publishes them: the npm packages and the wheels through Trusted
-# Publishing, the C archives on a GitHub Release. A manual dispatch builds and checks
-# everything and publishes nothing.
-#
-# `cargo xtask package` does the building and packing, so a runner only installs tools
-# and calls it. Linux artifacts are linked by `cargo zigbuild` against glibc 2.17 (and
-# musl), so one build loads on any distribution as old as manylinux2014.
-#
-# A tag runs the jobs in this order: `verify` refuses a tag that is not on main, whose CI
-# did not pass, or whose version the manifests do not all say; `draft` opens a draft
-# release; each build job uploads its artifacts to the draft; the publish jobs take them
-# from there; `finish` makes the release public. A build job never holds an OIDC token,
-# and a publish job builds nothing.
-#
-# One-time setup, outside this file:
-# - npm: each of the nine packages (`proxy-watch` and `proxy-watch-<platform>`) has a
-#   Trusted Publisher naming this repository, workflow `bindings-release.yml` and
-#   environment `npm`. npm configures one only on a package that exists, so the first
-#   version of each is published by hand.
-# - PyPI: a (pending) Trusted Publisher for `proxy-watch` naming this repository, this
-#   workflow and environment `pypi`.
-
 on:
   workflow_dispatch:
   push:
@@ -40,24 +16,21 @@ env:
   MATURIN_VERSION: 1.15.0
   NPM_VERSION: 11.21.0
   UV_VERSION: 0.12.22
-  # Rust's own floor for aarch64-apple-darwin; the x86-64 build takes the same.
+  CARGO_ABOUT_VERSION: 0.9.2
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
-  # --- verify -------------------------------------------------------------------
   verify:
     name: versions agree
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read # `gh run list`
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # `merge-base` needs main's history
+          fetch-depth: 0
       - name: Every manifest names one version, and the loader checks for it
-        # The npm loader that napi-rs generates compares each platform package's version
-        # with its own, so `index.js` is regenerated whenever the version moves.
         run: |
           set -euo pipefail
           version=$(jq -r .version bindings/node/package.json)
@@ -86,24 +59,8 @@ jobs:
             fail=1
           fi
           exit "$fail"
-      - name: The tag is on main, and CI passed there
-        # As `release.yml` checks it: a push run, or a dispatch that ran every job.
+      - uses: ./.github/actions/release-gate
         if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_REF_NAME is not on main"
-            exit 1
-          fi
-          runs=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success \
-            --json event,displayTitle \
-            --jq '[.[] | select(.event == "push" or .displayTitle == "CI (all, all)")] | length')
-          if [ "$runs" -lt 1 ]; then
-            echo "::error::no successful CI run for $GITHUB_SHA"
-            exit 1
-          fi
 
   draft:
     name: draft release
@@ -114,56 +71,48 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The notes are this version's section of `bindings/CHANGELOG.md`, the heading line
-      # dropped, followed by a line on the C archives.
-      - name: Cut the notes out of the changelog
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#bindings-v}"
-          awk -v v="$version" '
-            index($0, "## [" v "] - ") == 1 { inside = 1; next }
-            inside && index($0, "## ") == 1   { exit }
-            inside && /^\[[0-9.]+\]: /        { next }
-            inside                            { print }
-          ' bindings/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          test -s "$RUNNER_TEMP/notes.md"
-          printf '\nThe C archives below each carry the header, static and shared libraries, and their license notices.\n' >> "$RUNNER_TEMP/notes.md"
-          cat "$RUNNER_TEMP/notes.md"
+      - uses: ./.github/actions/changelog-notes
+        id: notes
+        with:
+          changelog: bindings/CHANGELOG.md
+          tag-prefix: bindings-v
       - name: gh release create --draft
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ steps.notes.outputs.path }}
         run: |
+          printf '\nThe C archives below each carry the header, static and shared libraries, and their license notices.\n' >> "$NOTES"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "$GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+            --notes-file "$NOTES"
 
-  # --- build --------------------------------------------------------------------
   linux:
     name: build (linux, android)
     needs: [verify, draft]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write # the draft release, on a tag
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-linux-android,x86_64-linux-android
           components: rust-src
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install the packaging tools
         run: |
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/pip" install "maturin==$MATURIN_VERSION" "ziglang==$ZIGLANG_VERSION" "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION"
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
-          bash .github/scripts/install_cargo_about.sh
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about@${{ env.CARGO_ABOUT_VERSION }}
+          fallback: none
       - name: Package
         run: |
           set -euo pipefail
-          # API 21 is the floor Rust's Android targets build for. `ANDROID_NDK_LATEST_HOME` is
-          # the runner's own variable: the shell sees it, the `env` context does not.
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/aarch64-linux-android21-clang"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$ndk/x86_64-linux-android21-clang"
@@ -193,7 +142,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install dist/proxy_watch-*-abi3-manylinux*_x86_64.whl
           "$RUNNER_TEMP/py/bin/python" -m unittest discover -s bindings/python/tests -v
-          # uv fetches the free-threaded interpreter into its own cache, off `PATH`.
           "$RUNNER_TEMP/py/bin/pip" install "uv==$UV_VERSION"
           "$RUNNER_TEMP/py/bin/uv" venv -p 3.14t "$RUNNER_TEMP/py-ft"
           "$RUNNER_TEMP/py/bin/uv" pip install -p "$RUNNER_TEMP/py-ft" dist/proxy_watch-*-cp314t-manylinux*_x86_64.whl
@@ -224,9 +172,6 @@ jobs:
             cc -I"$c/include" /tests/smoke.c "$c/lib/libproxy_watch_c.a" $(cat "$c/lib/native-static-libs.txt") -o /tmp/smoke-static && /tmp/smoke-static
             cc -I"$c/include" /tests/smoke.c -L"$c/lib" -lproxy_watch_c -Wl,-rpath,"$c/lib" -o /tmp/smoke-shared && /tmp/smoke-shared'
       - name: ARMv7, under QEMU
-        # `qemu-user-static` registers its interpreters with the fix-binary flag, so an ARM
-        # container runs on the x86-64 runner. Node under QEMU's 32-bit ARM emulation runs out
-        # of heap at startup unless `--max-old-space-size` caps it.
         run: |
           set -euo pipefail
           sudo apt-get install -y -q qemu-user-static > /dev/null
@@ -249,21 +194,24 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: macos-latest
     permissions:
-      contents: write # the draft release, on a tag
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: rust-src
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install the packaging tools
         run: |
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/pip" install "maturin==$MATURIN_VERSION"
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
-          bash .github/scripts/install_cargo_about.sh
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about@${{ env.CARGO_ABOUT_VERSION }}
+          fallback: none
       - name: Package
         run: |
           set -euo pipefail
@@ -275,7 +223,6 @@ jobs:
           ls -l dist
       - name: Every artifact carries its licenses
         run: python3 .github/scripts/check_bindings_artifacts.py dist
-      # The runner is arm64; the x86-64 artifacts are built and packed but not loaded.
       - name: Node
         run: |
           cp bindings/node/npm/darwin-arm64/proxy-watch.darwin-arm64.node bindings/node/proxy-watch.node
@@ -311,24 +258,27 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: windows-latest
     permissions:
-      contents: write # the draft release, on a tag
+      contents: write
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
           components: rust-src
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install the packaging tools
         run: |
           python -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/Scripts/pip" install "maturin==$MATURIN_VERSION"
           echo "$RUNNER_TEMP/tools/Scripts" >> "$GITHUB_PATH"
-          bash .github/scripts/install_cargo_about.sh
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about@${{ env.CARGO_ABOUT_VERSION }}
+          fallback: none
       - name: Package
         run: |
           set -euo pipefail
@@ -340,7 +290,6 @@ jobs:
           ls -l dist
       - name: Every artifact carries its licenses
         run: python .github/scripts/check_bindings_artifacts.py dist
-      # The runner is x64; the ARM64 artifacts are built and packed but not loaded.
       - name: Node
         run: |
           cp bindings/node/npm/win32-x64-msvc/proxy-watch.win32-x64-msvc.node bindings/node/proxy-watch.node
@@ -360,9 +309,6 @@ jobs:
           set -euo pipefail
           unzip -q dist/proxy-watch-c-*-x86_64-pc-windows-msvc.zip -d "$RUNNER_TEMP"
           c=$(echo "$RUNNER_TEMP"/proxy-watch-c-*-x86_64-pc-windows-msvc)
-          # Linked the way the README tells an MSVC program to: `/MD`, with rustc's list, which is
-          # in `link.exe` syntax, after `/link`. `MSYS2_ARG_CONV_EXCL` keeps Git Bash from
-          # rewriting the `/` options into paths.
           MSYS2_ARG_CONV_EXCL='*' clang-cl /nologo /MD /I"$c/include" bindings/c/tests/smoke.c /Fe:"$RUNNER_TEMP/smoke-static.exe" /link "$c/lib/proxy_watch_c.lib" $(cat "$c/lib/native-static-libs.txt")
           "$RUNNER_TEMP/smoke-static.exe"
           clang -I"$c/include" bindings/c/tests/smoke.c "$c/lib/proxy_watch_c.dll.lib" -o "$RUNNER_TEMP/smoke.exe"
@@ -373,7 +319,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
-  # --- publish ------------------------------------------------------------------
   npm:
     name: publish (npm)
     needs: [linux, macos, windows]
@@ -381,22 +326,17 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     permissions:
-      contents: write # read the draft release
-      id-token: write # npm Trusted Publishing
+      contents: write
+      id-token: write
     steps:
       - name: Fetch the packed tarballs
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.tgz' --dir dist
       - name: npm publish
-        # Platform packages first: the root names them as optional dependencies, and an
-        # install of the root alone between the two steps would find none.
         run: |
           set -euo pipefail
-          # The runner's Node lives under `/usr/local`, which only root can write.
           sudo npm install -g "npm@$NPM_VERSION"
-          # The leading `./` makes npm read each argument as a file: `dist/<name>.tgz`
-          # parses as a GitHub `owner/repo` shorthand.
           for package in ./dist/proxy-watch-*-[0-9]*.tgz; do
             npm publish "$package" --access public
           done
@@ -409,8 +349,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      contents: write # read the draft release
-      id-token: write # PyPI Trusted Publishing
+      contents: write
+      id-token: write
     steps:
       - name: Fetch the wheels
         env:
