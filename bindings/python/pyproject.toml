@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "proxy-watch"
-version = "0.2.1"
+version = "0.3.0"
 description = "The operating system's proxy settings, layered with *_proxy, and the route each URL takes under them, for Python"
 readme = "README.md"
 license = "(MIT OR Apache-2.0) AND Unicode-3.0 AND Zlib AND ISC AND CC0-1.0"
