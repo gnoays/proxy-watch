@@ -24,7 +24,7 @@
 //! PAC / WPAD still surface as `Error::PacNotSupported` from `resolve()`, same as
 //! `examples/resolve.rs`. Script evaluation is `examples/pac.rs`.
 
-use proxy_watch::{EnvPrecedence, ProxyConfigSource, ProxyEnv, ProxyStep, Url, read, resolve};
+use proxy_watch::{EnvPrecedence, ProxyConfigSource, ProxyEnv, Url, read, resolve};
 
 const DEFAULT_URLS: &[&str] = &[
     "http://example.com/",
@@ -54,8 +54,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         EnvPrecedence::BeforeSystem
     };
-    // `with_env` carries the OS snapshot's `fallbacks` and stamps the result with the older
-    // of the two reads, so this is one call and not an assembled source list.
     let config = read()?.with_env(&ProxyEnv::from_env()?, precedence);
 
     println!(
@@ -66,19 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "env first (if set), then OS"
         }
     );
-    println!("effective: {:?}", config.effective);
+    println!("effective: {:?}", config.effective());
     println!("sources:");
-    for (source, mode) in &config.sources {
-        println!("  {source:?} -> {mode:?}");
+    for record in &config.sources {
+        println!("  {:?} -> {:?}", record.source, record.settings);
     }
-    if !config.fallbacks.is_empty() {
-        println!("fallbacks: {:?}", config.fallbacks);
+    if !config.unreadable.is_empty() {
+        println!("unreadable: {:?}", config.unreadable);
     }
-    // Not the same as "no `*_proxy` variables are set". What is folded in as nothing at all
-    // is an environment that specified nothing *and* dropped nothing, and an empty value is
-    // a specification: `http_proxy=` means "no proxy for http", so it leaves an `Env`
-    // source and, under the default policy here, outranks the OS. A value that could not be
-    // parsed leaves one too, behind the OS sources rather than in front of them.
     if config.source(ProxyConfigSource::Env).is_none() {
         println!("(the process environment contributed nothing to this snapshot)\n");
     } else {
@@ -91,18 +84,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(steps) => {
                 let decision: Vec<String> = steps
                     .iter()
-                    .map(|step| match step.endpoint() {
-                        None => "DIRECT".to_owned(),
-                        Some(endpoint) => match endpoint.scheme_hint {
-                            Some(_) => endpoint.to_string(),
-                            None => format!("{}://{endpoint}", step.scheme().unwrap_or("?")),
-                        },
+                    .map(|step| {
+                        step.endpoint()
+                            .map_or_else(|| "DIRECT".to_owned(), ToString::to_string)
                     })
                     .collect();
                 println!("{input} -> {}", decision.join(", "));
-                if let Some(ProxyStep::Socks5(endpoint)) = steps.first() {
-                    println!("  (a SOCKS5 proxy: {endpoint})");
-                }
             }
             Err(error) => println!("{input} -> error: {error}"),
         }

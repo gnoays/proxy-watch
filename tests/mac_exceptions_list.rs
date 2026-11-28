@@ -1,121 +1,3 @@
-//! What CFNetwork does with an `ExceptionsList`, asked on a real Mac.
-//!
-//! # Why this is a CI job
-//!
-//! WinINet and WinHTTP, handed a bypass list directly, match a bare `example.com` in
-//! `ProxyOverride` to that name and **not** `api.example.com`
-//! (`a_bare_name_in_a_windows_list_is_the_one_host` in `tests/bypass.rs`). CFNetwork does
-//! the same with `ExceptionsList`, and the only other evidence within reach, Chromium's
-//! macOS reader, is a reimplementation and not the OS. Reading a bare name as a suffix
-//! reports a **wider** bypass than the machine has, so traffic a user believes is proxied
-//! comes back as [`ProxyStep::Direct`] (fail-open). `bypass_from_dict`
-//! (`src/sys/proxy_dict.rs`) therefore reads the list as `BypassDialect::MacOs`, and the
-//! rows here are held rather than read once: a macOS release that moves any of them fails
-//! this test rather than leaving the crate's incorrect answer undetected.
-//!
-//! # Why this can be a plain test and the Windows probe could not
-//!
-//! `CFNetworkCopyProxiesForURL` takes the proxy settings **as an argument**: the header's
-//! own wording is "a dictionary describing the available proxy settings; the dictionary's
-//! format should match the dictionary returned by `CFNetworkCopySystemProxySettings`". So
-//! the question can be put to the real matcher without reading the dynamic store, without
-//! writing it, and without a single packet: no `networksetup`, no `sudo`, no listener, no
-//! DNS lookup. That is strictly less invasive than the Windows probe, which had to observe
-//! whether a TCP connection reached a dead local listener, and it is why those scripts
-//! stayed out of the tree while this one comes in.
-//!
-//! It also means the file is safe on a developer's own Mac. It is not `#[ignore]`, because
-//! `#[ignore]` in this repository means "touches the real machine or its network, so CI
-//! runs it" and this touches neither.
-//!
-//! # What is asserted, and what is only read
-//!
-//! [`the_harness_can_tell_a_proxied_destination_from_a_bypassed_one`] is the premise, and
-//! it is asserted: an `http://` destination goes to the proxy when the list is empty, is
-//! bypassed when the list names it, and is bypassed when the list holds `*.` plus its
-//! parent domain. Nothing below means anything unless those three hold: the first proves
-//! the harness produces "proxy" at all, the second that CFNetwork honours a
-//! caller-supplied `ExceptionsList` at all, and the third that it honours one on a host
-//! that is not spelled out literally.
-//!
-//! Everything below the premise is **printed first and asserted afterwards**. A row goes
-//! into a `hold_row` only once the machine has answered it; a row not yet measured stays in
-//! the "still being read" section, where it prints and asserts nothing beyond being
-//! readable at all (a NULL array, an empty one, or an entry with no `kCFProxyTypeKey` fails
-//! the test rather than being silently scored). A reading written down before the machine
-//! gives it is a guess, and a guess in a table row is indistinguishable from a measurement.
-//!
-//! Run with `--nocapture` to see the table; CI's macOS integration step already passes it.
-//!
-//! # The answer the runner gives
-//!
-//! An `ExceptionsList` entry is compared to the destination as a **name**, with four
-//! spellings and nothing else:
-//!
-//! | entry | matches |
-//! |---|---|
-//! | `name` | that host, and nothing under it |
-//! | `*.name`, `.name` | what is under it, at any depth, and not the host itself |
-//! | `name.*` | that host, and anything whose leading labels are it |
-//! | a CIDR block | the addresses in it, `169.254/16` included |
-//!
-//! The third is the mirror of the second and not a suffix rule: `pw-probe.*` matched
-//! `pw-probe.invalid`, which is not *under* `pw-probe` in any sense DNS would recognise.
-//! Every other `*` is a character, so `*probe*`, `*invalid`, `pw-*.invalid` and a bare `*`
-//! match nothing. A `:port` in an entry kills it the same way, and so does a space at
-//! either end, because neither end is trimmed. Case is folded.
-//!
-//! Separately from any entry, **a bypass key's presence turns on a loopback bypass**.
-//! `127.0.0.1` and `localhost` go to the proxy when the settings carry neither
-//! `ExceptionsList` nor `ExcludeSimpleHostnames`, and bypass as soon as either is there,
-//! whatever is in it, including one empty string. The macOS reader carries this as
-//! [`ImplicitBypass::CfNetwork`] when a key is there and [`ImplicitBypass::Empty`] when
-//! neither is; [`BypassRules::bypass_loopback`] reads only `<-loopback>` and does not
-//! follow the key. An `ExceptionsList` with no element counts as no key: System Settings
-//! stores that shape for a cleared list, and `CFNetworkCopySystemProxySettings` drops it
-//! before CFNetwork sees it.
-//!
-//! # Where the Mac differs from the other sources
-//!
-//! `169.254/16`, `ExcludeSimpleHostnames` and the two subdomain spellings read the way the
-//! shared suffix reading has them. Four spellings do not, and reading any of them that way
-//! is **fail-open** (`Direct` for traffic the Mac hands the proxy):
-//!
-//!   * a bare name read as a suffix,
-//!   * a `*` read as a glob, the bare `*` worst of all (`HostPattern::All` is the proxy
-//!     switched off for every destination on a machine that proxies every one),
-//!   * a `:port` read as a constraint on an entry rather than the thing that kills it,
-//!   * whitespace around an entry trimmed off, when nothing here trims it and the entry it
-//!     surrounds is therefore a name no destination carries.
-//!
-//! `BypassDialect::MacOs` reads those four as the Mac does, and `bypass_from_dict` pushes
-//! with it. Two known divergences are left standing. `<local>` and `<-loopback>` bypass
-//! nothing here and stay recognised anyway, for the reason `src/sys/linux/gsettings_map.rs`
-//! gives for GLib: the tokens are read before the dialect so every source shares one
-//! vocabulary, and no macOS writer types a WinINet token. And `name.*` is built as a glob,
-//! which needs the dot and so misses the host itself; that one is fail-*closed*, measured
-//! in [`a_trailing_star_reaches_the_bare_host_and_this_crate_does_not`] rather than
-//! assumed.
-//!
-//! One row answered a question larger than the grammar: a dead entry costs itself and not
-//! the list, so `bypass_from_dict` dropping one entry and keeping the rest is what the
-//! machine does too.
-//!
-//! # The stand-in for "what this crate answers"
-//!
-//! The printed comparison uses [`parse::no_proxy`], not the macOS reader, because the macOS
-//! reader takes an `SCDynamicStore` and is `pub(crate)` besides. `no_proxy` parses with
-//! `BypassDialect::Suffix` and the macOS reader no longer does, so the column is the
-//! majority reading rather than this crate's macOS answer; for the rows that moved, it
-//! prints the majority reading beside what the machine does. The two other divergences are
-//! called out where they appear: the abbreviated CIDR (`169.254/16`), which only the macOS
-//! path expands, and `ExcludeSimpleHostnames`, which has no `no_proxy` spelling at all.
-//!
-//! [`BypassRules::bypass_loopback`]: proxy_watch::BypassRules::bypass_loopback
-//! [`ImplicitBypass::CfNetwork`]: proxy_watch::ImplicitBypass::CfNetwork
-//! [`ImplicitBypass::Empty`]: proxy_watch::ImplicitBypass::Empty
-//!
-//! [`ProxyStep::Direct`]: proxy_watch::ProxyStep::Direct
 #![cfg(target_os = "macos")]
 
 use std::ffi::c_void;
@@ -123,6 +5,7 @@ use std::ptr;
 
 use core_foundation::array::{CFArray, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation::base::{CFAllocatorRef, CFType, TCFType, kCFAllocatorDefault};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
@@ -130,22 +13,17 @@ use core_foundation::url::{CFURL, CFURLRef};
 
 use proxy_watch::parse;
 
-// Hand-written FFI, for the same reason `SCError` is hand-written in `src/sys/mac/mod.rs`:
-// a two-symbol surface with no safe equivalent in the `core-foundation` family.
-//
-// `kCFProxyTypeKey` and `kCFProxyTypeNone` are linked rather than spelled as string
-// literals because their *values* are not documented anywhere this crate can cite, only
-// their symbol names are, and a wrong literal would fail silently, scoring every row as
-// "proxy". A wrong symbol name is a link error instead, which is loud. The dictionary keys
-// below go the other way and are literals: `HTTPEnable`, `HTTPProxy`, `HTTPPort`,
-// `ExceptionsList` and `ExcludeSimpleHostnames` are the same strings
-// `src/sys/proxy_dict.rs` matches on against the dictionaries CI reads off real runners.
 #[link(name = "CFNetwork", kind = "framework")]
 #[allow(non_upper_case_globals)]
 unsafe extern "C" {
     fn CFNetworkCopyProxiesForURL(url: CFURLRef, proxy_settings: CFDictionaryRef) -> CFArrayRef;
     static kCFProxyTypeKey: CFStringRef;
     static kCFProxyTypeNone: CFStringRef;
+    static kCFProxyHostNameKey: CFStringRef;
+    static kCFProxyTypeHTTP: CFStringRef;
+    static kCFProxyTypeHTTPS: CFStringRef;
+    static kCFProxyTypeAutoConfigurationURL: CFStringRef;
+    static kCFProxyAutoConfigurationURLKey: CFStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -157,21 +35,11 @@ unsafe extern "C" {
     ) -> CFURLRef;
 }
 
-/// The proxy the settings dictionary names. Never contacted: `CFNetworkCopyProxiesForURL`
-/// answers from the dictionary, so nothing here opens a socket, but it has to be somewhere
-/// a reader would not mistake for a real one if it ever did.
 const PROXY_HOST: &str = "127.0.0.1";
 const PROXY_PORT: i64 = 8080;
 
-/// The domain every destination sits under. `.invalid` is reserved by RFC 6761 §6.4 and
-/// cannot resolve, so a stray lookup would fail rather than reach anyone.
 const DOMAIN: &str = "pw-probe.invalid";
 
-/// Ask CFNetwork whether `http://destination/` bypasses the proxy under these settings.
-///
-/// `true` means the first returned proxy entry is `kCFProxyTypeNone`: the header's "no
-/// proxy should be used; contact the origin server directly". Anything else means the
-/// request would go to the proxy, so the entry did not match.
 fn cfnetwork_bypasses(exceptions: &[&str], exclude_simple_hostnames: bool, dest: &str) -> bool {
     let mut settings: Vec<(CFString, CFType)> = vec![
         (
@@ -187,9 +55,6 @@ fn cfnetwork_bypasses(exceptions: &[&str], exclude_simple_hostnames: bool, dest:
             CFNumber::from(PROXY_PORT).as_CFType(),
         ),
     ];
-    // An empty list is left out rather than written as an empty array: the control row
-    // wants the shape of a machine with no exceptions configured, not one configured with
-    // none, and only the former is what an unconfigured Mac hands over.
     if !exceptions.is_empty() {
         let entries: Vec<CFString> = exceptions.iter().map(|e| CFString::new(e)).collect();
         settings.push((
@@ -256,10 +121,6 @@ fn cfnetwork_bypasses(exceptions: &[&str], exclude_simple_hostnames: bool, dest:
     kind == type_none
 }
 
-/// What this crate answers for the same row, through the public API.
-///
-/// See the module doc for why `no_proxy` stands in for the macOS reader, and for the two
-/// rows where it does not.
 fn this_crate_bypasses(exceptions: &[&str], dest: &str) -> bool {
     parse::no_proxy(&exceptions.join(",")).matches_authority(dest)
 }
@@ -268,7 +129,6 @@ fn verdict(bypasses: bool) -> &'static str {
     if bypasses { "bypass" } else { "proxy " }
 }
 
-/// Print one row and hand back CFNetwork's answer, so a caller can still assert on it.
 fn read_row(exceptions: &[&str], dest: &str) -> bool {
     let measured = cfnetwork_bypasses(exceptions, false, dest);
     println!(
@@ -281,25 +141,6 @@ fn read_row(exceptions: &[&str], dest: &str) -> bool {
     measured
 }
 
-// --------------------------------------------------------------------------------
-// the premise
-// --------------------------------------------------------------------------------
-
-/// Three rows that must hold whatever the dialect turns out to be, because every reading
-/// below is meaningless without them.
-///
-/// Without the first, the harness might report "bypass" for everything and the table would
-/// read as a list of matches. Without the second, `CFNetworkCopyProxiesForURL` might be
-/// ignoring the `ExceptionsList` key in a caller-built dictionary entirely, which is the
-/// only way this whole approach could be invalid, since the header only promises the
-/// dictionary's *format* matches `CFNetworkCopySystemProxySettings`, not that every key in
-/// it is honoured. Without the third, it might be honouring the list only as a literal
-/// string comparison, which would make the disputed rows uninteresting for a different
-/// reason.
-///
-/// `*.` plus the parent domain is the shape Apple's own default `ExceptionsList` ships
-/// (`*.local`), and the shape macOS System Settings offers as the example, so the third row
-/// is the one the platform is least likely to disagree about.
 #[test]
 fn the_harness_can_tell_a_proxied_destination_from_a_bypassed_one() {
     assert!(
@@ -319,10 +160,6 @@ fn the_harness_can_tell_a_proxied_destination_from_a_bypassed_one() {
     );
 }
 
-/// Assert one row and print it either way, so a passing run still prints the whole table.
-///
-/// Every row held below is the machine's answer, not a prediction. The one that invited a prediction, `<-loopback>` against
-/// `127.0.0.1`, goes the other way from the one the grammar suggests.
 fn hold_row(exceptions: &[&str], dest: &str, bypasses: bool) {
     assert_eq!(
         read_row(exceptions, dest),
@@ -331,20 +168,6 @@ fn hold_row(exceptions: &[&str], dest: &str, bypasses: bool) {
     );
 }
 
-// --------------------------------------------------------------------------------
-// what the machine answered
-// --------------------------------------------------------------------------------
-
-/// A bare entry is one host and not a suffix.
-///
-/// A bare `pw-probe.invalid` in an `ExceptionsList` is **that host and no other**.
-/// `api.pw-probe.invalid` goes to the proxy. WinINet and WinHTTP answer the same way, and
-/// `BypassDialect::Suffix` (what `bypass_from_dict` reaches for if nothing stops it)
-/// answers the opposite.
-///
-/// The third row is what keeps this from being a narrower quirk: `xpw-probe.invalid` also
-/// proxies, so the rule is not "suffix on a dot boundary" *or* "suffix by bare string", it
-/// is equality. The fourth is the control that separates the two verdicts at all.
 #[test]
 fn a_bare_name_is_the_one_host_and_not_anything_under_it() {
     println!("--- CFNetwork ExceptionsList, a bare name ---");
@@ -352,21 +175,10 @@ fn a_bare_name_is_the_one_host_and_not_anything_under_it() {
     hold_row(&[DOMAIN], &format!("api.{DOMAIN}"), false);
     hold_row(&[DOMAIN], &format!("x{DOMAIN}"), false);
     hold_row(&[DOMAIN], "other.invalid", false);
-    // Case is folded, so equality is on the name and not on the bytes. Matching this row is
-    // the only behaviour on which `Suffix` and `Exact` necessarily agree; it is here so the
-    // rule above cannot be mistaken for "compares the string as given".
     hold_row(&[&DOMAIN.to_uppercase()], DOMAIN, true);
-    // A reverse containment, to fix the direction: the entry being *longer* than the
-    // destination does not match either.
     hold_row(&[&format!("api.{DOMAIN}")], DOMAIN, false);
 }
 
-/// `*.` and a leading `.` are the same rule, and neither takes the domain itself.
-///
-/// It is worth holding because the bare-name rule above must not break it. The leading-dot
-/// pair is the one with no counterpart
-/// anywhere else: WinINet **rejects** an entry beginning with `.` outright (`123`,
-/// `ERROR_INVALID_NAME`), so a list that is valid on macOS is not valid on Windows.
 #[test]
 fn a_leading_star_dot_or_dot_takes_what_is_under_the_domain_and_not_the_domain() {
     println!("--- CFNetwork ExceptionsList, subdomain forms ---");
@@ -378,16 +190,6 @@ fn a_leading_star_dot_or_dot_takes_what_is_under_the_domain_and_not_the_domain()
     }
 }
 
-/// `169.254/16` is Apple's reading, not Chromium's.
-///
-/// The abbreviated form is Apple's own default `ExceptionsList` spelling and one `IpNet`
-/// rejects outright, so `expand_abbreviated_cidr` in `src/sys/proxy_dict.rs` pads it. It
-/// pads to `169.254.0.0/16`, the link-local range; Chromium's URL-standard IPv4 parser
-/// makes the same text `169.0.0.254/16`. The two rows are the two readings put to
-/// CFNetwork as destinations, and CFNetwork bypasses the first and proxies the second.
-///
-/// Read alone rather than through [`read_row`], because `no_proxy` is not the code that
-/// expands this and its column would be answering about the wrong function.
 #[test]
 fn the_abbreviated_cidr_means_what_apple_means_by_it() {
     println!("--- CFNetwork ExceptionsList, abbreviated CIDR ---");
@@ -401,18 +203,10 @@ fn the_abbreviated_cidr_means_what_apple_means_by_it() {
         );
         assert_eq!(measured, bypasses, "169.254/16 against {dest}");
     }
-    // The unabbreviated spelling, so the rows above are about the abbreviation and not
-    // about whether CIDR works at all, and a prefix that does not contain the address, so
-    // "bypass" is not what every CIDR entry returns.
     hold_row(&["10.0.0.0/8"], "10.1.2.3", true);
     hold_row(&["10.0.0.0/8"], "11.1.2.3", false);
 }
 
-/// `ExcludeSimpleHostnames` is exactly the dotless names, which is what this crate assumed.
-///
-/// The second row is the one worth having: a switch that also caught dotted names would
-/// make `BypassRules::exclude_simple_hostnames` too narrow rather than too wide. It does
-/// not. Read alone because the flag has no `no_proxy` spelling at all.
 #[test]
 fn exclude_simple_hostnames_is_the_names_with_no_dot_in_them() {
     println!("--- CFNetwork ExcludeSimpleHostnames ---");
@@ -426,24 +220,8 @@ fn exclude_simple_hostnames_is_the_names_with_no_dot_in_them() {
         );
         assert_eq!(measured, bypasses, "ExcludeSimpleHostnames against {dest}");
     }
-    // It is also a flag and not a spelling (writing `<local>` into the list enables none
-    // of this behaviour), but that row belongs to the token below, where it is asserted
-    // rather than mentioned.
 }
 
-/// `<local>` is an ordinary name to CFNetwork, and this crate reads a rule where the
-/// machine reads none.
-///
-/// It bypasses nothing on macOS (not a dotless name, not a dotted one), which is what
-/// every other rule here predicts, since `<`, `>` and `l` are compared as characters and
-/// no host is spelled that way. But `HostPattern::parse_in` reads the token before it
-/// looks at the dialect, so this crate turns a macOS `ExceptionsList` entry of `<local>`
-/// into a bypass of every dotless name. GNOME's `ignore-hosts` has the same shape and is
-/// left standing for want of a way to ask; for macOS there was one.
-///
-/// The other token, `<-loopback>`, is held in
-/// [`a_bypass_key_is_what_turns_on_the_loopback_bypass_not_any_entry_in_it`] instead: it
-/// appeared to bypass `127.0.0.1`, and what was actually bypassing it was the list.
 #[test]
 fn the_local_token_bypasses_nothing_here() {
     println!("--- CFNetwork ExceptionsList, WinINet tokens ---");
@@ -451,29 +229,9 @@ fn the_local_token_bypasses_nothing_here() {
     hold_row(&["<local>"], DOMAIN, false);
 }
 
-/// A `*` is syntax at a label boundary at either end of the entry, and a literal anywhere
-/// else.
-///
-/// The forms that work are `*.name` and `.name` for what is under a domain, and `name.*`
-/// for the host plus anything whose *leading* labels are it. The last is the mirror of the
-/// first and not the suffix rule it resembles: `pw-probe.*` matches `pw-probe.invalid`,
-/// which is not under `pw-probe`. So `ExceptionsList` has no spelling for "this domain and
-/// everything beneath it" at all: the two directions are separate entries.
-///
-/// A `*` that is not a whole label matches nothing, because it is compared as a character
-/// and no host contains one: `*probe*`, `*invalid` (no dot before the star), `pw-*.invalid`
-/// (a star inside a label) and a bare `*` are all dead entries. WinINet answers three of
-/// those the other way (`pw-probe.*` **and** `*probe*` both match there), so `*` is a
-/// general glob on Windows and is not one here. `BypassDialect::MacOs` refuses the four dead
-/// spellings, so they land in `BypassRules::rejected` rather than in the list; the WinINet
-/// reading would admit every one of them.
-///
-/// A whole-label `*` elsewhere (`www.*.test`, `10.*.*.*`) does match on macOS, by a
-/// right-to-left label rule this crate does not follow; these rows do not cover it.
 #[test]
 fn a_star_is_syntax_at_a_label_boundary_and_a_literal_anywhere_else() {
     println!("--- CFNetwork ExceptionsList, star placement ---");
-    // A trailing `.*` takes the domain itself, unlike a leading `*.`.
     hold_row(&[&format!("{DOMAIN}.*")], DOMAIN, true);
     hold_row(
         &[&format!("{DOMAIN}.*")],
@@ -481,10 +239,8 @@ fn a_star_is_syntax_at_a_label_boundary_and_a_literal_anywhere_else() {
         true,
     );
     hold_row(&["pw-probe.*"], DOMAIN, true);
-    // And a leading `*.` reaches an arbitrary depth, not one label.
     hold_row(&["*.invalid"], DOMAIN, true);
 
-    // Everything else is a character.
     hold_row(&["*probe*"], &format!("api.{DOMAIN}"), false);
     hold_row(&["*probe*"], DOMAIN, false);
     hold_row(&["*invalid"], DOMAIN, false);
@@ -493,15 +249,6 @@ fn a_star_is_syntax_at_a_label_boundary_and_a_literal_anywhere_else() {
     hold_row(&[""], DOMAIN, false);
 }
 
-/// A port in an entry makes the entry match nothing: the port is not ignored, the entry
-/// is dead.
-///
-/// A portless destination cannot tell those apart. The middle two rows separate them: an
-/// entry of `{DOMAIN}:8081` does not match a destination on 8081. `HostPattern` carries a port and matches on it, so on macOS this
-/// crate has a rule the machine does not.
-///
-/// The last row is the other direction, and it is the one that shows the port is not part
-/// of the comparison at all: a portless entry matches a destination that has one.
 #[test]
 fn a_port_in_an_entry_makes_it_match_nothing() {
     println!("--- CFNetwork ExceptionsList, ports ---");
@@ -519,25 +266,6 @@ fn a_port_in_an_entry_makes_it_match_nothing() {
     hold_row(&[DOMAIN], &format!("{DOMAIN}:8081"), true);
 }
 
-/// macOS bypasses its own machine as soon as the settings carry a bypass key at all, and
-/// not before, which is not a rule about any entry.
-///
-/// With no `ExceptionsList` key, CFNetwork sends `127.0.0.1`, `localhost` and `[::1]` to
-/// the proxy, and the macOS reader carries `ImplicitBypass::Empty` for such a dictionary
-/// and `ImplicitBypass::CfNetwork` once either key is there. A Mac configured through
-/// System Settings has the key while its list holds an entry (the `SCDynamicStore`
-/// dictionary the watcher test reads off this same runner carries `*.local` and
-/// `169.254/16`), and any entry at all turns the bypass on. A cleared list leaves an
-/// empty array that the system settings call drops, so it turns nothing on.
-///
-/// No entry is matching loopback: `<-loopback>` (a WinINet token, a dead literal here by
-/// every rule above), `<local>`, `other.invalid` and an empty-string entry all bypass
-/// `127.0.0.1`, while the control row has `<-loopback>` still proxying an ordinary
-/// destination. `ExcludeSimpleHostnames` alone does it as well, and `127.0.0.1` is not a
-/// simple hostname.
-///
-/// The keyless row is a dictionary only this harness builds, and it is held because it
-/// shows the loopback bypass is a property of a configured machine, not of CFNetwork.
 #[test]
 fn a_bypass_key_is_what_turns_on_the_loopback_bypass_not_any_entry_in_it() {
     println!("--- CFNetwork, loopback with no bypass key at all ---");
@@ -556,19 +284,13 @@ fn a_bypass_key_is_what_turns_on_the_loopback_bypass_not_any_entry_in_it() {
     }
 
     println!("--- CFNetwork, loopback with a list present ---");
-    // Four entries with nothing in common: a token, a token, an unrelated name, and no
-    // name at all. All four bypass, so the entry is not what is doing it.
     for entry in ["<-loopback>", "<local>", "other.invalid", ""] {
         for dest in ["127.0.0.1", "localhost"] {
             hold_row(&[entry], dest, true);
         }
     }
-    // The control: whatever the presence of a list switches on, it is not a bypass of
-    // everything: the ordinary destination every other row here proxies still proxies.
     hold_row(&["<-loopback>"], DOMAIN, false);
 
-    // The other bypass key does it too, and `127.0.0.1` is not a name with no dot in it,
-    // so this is not `ExcludeSimpleHostnames` doing what it says either.
     println!("--- CFNetwork ExcludeSimpleHostnames, addresses ---");
     for dest in ["127.0.0.1", "localhost"] {
         let measured = cfnetwork_bypasses(&[], true, dest);
@@ -582,19 +304,6 @@ fn a_bypass_key_is_what_turns_on_the_loopback_bypass_not_any_entry_in_it() {
     }
 }
 
-// --------------------------------------------------------------------------------
-// what the grammar does not decide
-// --------------------------------------------------------------------------------
-
-/// Neither end of an entry is trimmed, so a pasted space kills it.
-///
-/// `BypassDialect::trim` must not cut either end for macOS. Trimming on the majority
-/// dialect's habit rather than on anything measured is a fail-open of the same class as the
-/// three the dialect already carries: ` pw-probe.invalid` proxies on the Mac, and a trim
-/// makes it a live bypass rule here. macOS is the one dialect that trims neither end (GNOME
-/// trims the trailing one because `g_strchomp` does) and the surviving space meets the
-/// whitespace guard in `HostPattern::parse_in`, so the entry reaches
-/// `BypassRules::rejected` instead of sitting in the list looking live.
 #[test]
 fn whitespace_around_an_entry_is_part_of_the_name_and_kills_it() {
     println!("--- CFNetwork ExceptionsList, whitespace around an entry ---");
@@ -603,18 +312,6 @@ fn whitespace_around_an_entry_is_part_of_the_name_and_kills_it() {
     }
 }
 
-/// One unreadable entry costs itself and nothing else.
-///
-/// This was the row worth more than the rest together, and it came back the affordable way.
-/// `bypass_from_dict` drops the entry it cannot read and keeps the list; had CFNetwork
-/// abandoned the whole list instead, a Mac with one bad exception would be proxying
-/// everything while this crate reported the good entries as live bypasses, a defect an
-/// order larger than any single-entry disagreement, and one no amount of per-entry accuracy
-/// would have reached.
-///
-/// Three shapes of dead entry, because "unreadable" is not one thing: `*probe*` parses as a
-/// name CFNetwork then matches nothing with, `!!!` is not a host at all, and `" "` is a row
-/// left blank in the settings list.
 #[test]
 fn a_dead_entry_beside_a_live_one_costs_only_itself() {
     println!("--- CFNetwork ExceptionsList, one dead entry beside a live one ---");
@@ -623,46 +320,18 @@ fn a_dead_entry_beside_a_live_one_costs_only_itself() {
     hold_row(&["!!!", DOMAIN], DOMAIN, true);
 }
 
-/// `name.*` reaches the bare `name`, and this crate does not follow it there.
-///
-/// The last open row of the star grammar. Every `name.*` row held above has two labels in
-/// the head, so none of them separated "the host plus what leads with it" from "what leads
-/// with it". This one does: `pw-probe.*` bypasses a bare `pw-probe`.
-///
-/// Left standing rather than fixed, and the direction is why. This crate builds `name.*` as
-/// a glob that needs the literal dot, so it answers `proxy` for a destination the Mac sends
-/// direct: reported through the proxy, actually bypassed, which costs a reader accuracy and
-/// costs no traffic its confidentiality. Following it would cost a `HostPattern` variant
-/// for one spelling. Held so the divergence is measured rather than assumed, the same way
-/// [`the_local_token_bypasses_nothing_here`] holds the other one.
 #[test]
 fn a_trailing_star_reaches_the_bare_host_and_this_crate_does_not() {
     println!("--- CFNetwork ExceptionsList, a trailing star over no labels ---");
     hold_row(&["pw-probe.*"], "pw-probe", true);
 }
 
-/// IPv6 loopback bypasses once a list is present, which is what `ImplicitBypass::CfNetwork`
-/// answers.
-///
-/// The keyless rows in [`a_bypass_key_is_what_turns_on_the_loopback_bypass_not_any_entry_in_it`] show
-/// `[::1]` going to the proxy with no bypass key at all; this is the other half. Both halves
-/// matter: the loopback bypass belongs to a configured machine rather than to CFNetwork,
-/// which is why the macOS reader picks the set by whether the dictionary has a key.
 #[test]
 fn ipv6_loopback_bypasses_with_a_list_present() {
     println!("--- CFNetwork, IPv6 loopback with a list present ---");
     hold_row(&["other.invalid"], "[::1]", true);
 }
 
-/// CFNetwork's implicit set is three destinations (`localhost`, `127.0.0.1` and `[::1]`),
-/// and this crate's macOS reader carries exactly those, as `ImplicitBypass::CfNetwork`.
-///
-/// Every other destination below went to the proxy with a list present that names none of
-/// them: the rest of `127.0.0.0/8`, `*.localhost`, a trailing dot, `loopback`, the
-/// IPv4-mapped spelling, and both link-local ranges. `ImplicitBypass::Broad` answers each
-/// of those but the link-local ranges direct, which is why macOS does not carry it. The default list a Mac ships with names
-/// `169.254/16`, so the IPv4 link-local rows go direct on a stock Mac through that entry;
-/// `fe80::/10` has no entry and goes to the proxy.
 #[test]
 fn cfnetwork_implicit_bypass_is_three_destinations() {
     println!("--- CFNetwork, implicit set with a list present ---");
@@ -692,9 +361,6 @@ fn cfnetwork_implicit_bypass_is_three_destinations() {
     }
 }
 
-/// Hold every row and report all the ones that moved together, so one surprise does not
-/// hide the answers behind it: the first run of the two tests below stopped at its first
-/// row and left the rest unread.
 fn hold_rows(rows: &[(&[&str], &str, bool)]) {
     let moved: Vec<String> = rows
         .iter()
@@ -704,12 +370,6 @@ fn hold_rows(rows: &[(&[&str], &str, bool)]) {
     assert!(moved.is_empty(), "CFNetwork changed its answer: {moved:#?}");
 }
 
-/// CFNetwork reads a trailing dot as the DNS root, on the destination and on the entry
-/// alike: `pw-probe.invalid` bypasses `pw-probe.invalid.` and `pw-probe.invalid.`
-/// bypasses `pw-probe.invalid` (run 36878816049). The macOS reader sets
-/// `BypassRules::strip_trailing_dot` and keeps a dotted entry on that reading. The
-/// implicit set is the exception: `localhost.` is proxied
-/// ([`cfnetwork_implicit_bypass_is_three_destinations`]).
 #[test]
 fn cfnetwork_sheds_a_trailing_dot() {
     println!("--- CFNetwork, a trailing dot ---");
@@ -729,9 +389,6 @@ fn cfnetwork_sheds_a_trailing_dot() {
     ]);
 }
 
-/// An entry written as an IPv4 address does not reach the same address in its IPv4-mapped
-/// IPv6 spelling (run 36878816049), which is why the macOS reader clears
-/// `BypassRules::ipv4_mapped_as_ipv4`.
 #[test]
 fn cfnetwork_reads_a_mapped_destination_as_written() {
     println!("--- CFNetwork, an IPv4 entry against a mapped destination ---");
@@ -741,12 +398,6 @@ fn cfnetwork_reads_a_mapped_destination_as_written() {
     ]);
 }
 
-/// An IPv4 entry or destination written other than as four decimal octets is compared as
-/// text (run 37111301355). The URL grammar reads `012` as octal, `0xa` as hex and
-/// `10.66051` as a short form, all `10.1.2.3`; CFNetwork matches an address entry only to
-/// the same spelling, and a `*` glob against the spelling as written, the same table
-/// WinINet gives. The macOS reader refuses such an entry, since a destination reaches it
-/// already folded. The `no_proxy` column folds both sides and differs on purpose.
 #[test]
 fn non_decimal_ipv4_spellings_are_compared_as_text() {
     println!("--- CFNetwork, IPv4 spellings ---");
@@ -763,7 +414,6 @@ fn non_decimal_ipv4_spellings_are_compared_as_text() {
             rows.push((std::slice::from_ref(entry), dest, *entry == dest));
         }
     }
-    // Columns in the order of `spellings`.
     let globs: [(&[&str], [bool; 5]); 4] = [
         (&["10.*"], [true, false, false, true, true]),
         (&["*.3"], [true, true, true, false, false]),
@@ -778,15 +428,9 @@ fn non_decimal_ipv4_spellings_are_compared_as_text() {
     hold_rows(&rows);
 }
 
-/// A CIDR entry is read as decimal on both sides (run 37118881978): `012.1.2.0/24` is
-/// `12.1.2.0/24`, a destination written `010.1.2.5` is `10.1.2.5`, a leading zero in the
-/// prefix is still 24, and `0xa` is no address. Chromium reading the same list folds
-/// `012.1.2.0/24` to `10.1.2.0/24`, so the macOS reader refuses a CIDR address written
-/// other than as four decimal octets.
 #[test]
 fn cidr_addresses_are_read_as_decimal() {
     println!("--- CFNetwork, CIDR address spellings ---");
-    // Columns: 10.1.2.5, 012.1.2.5, 010.1.2.5, 12.1.2.5.
     let dests = ["10.1.2.5", "012.1.2.5", "010.1.2.5", "12.1.2.5"];
     let ten = [true, false, true, false];
     let table: [(&[&str], [bool; 4]); 6] = [
@@ -804,4 +448,277 @@ fn cidr_addresses_are_read_as_decimal() {
         }
     }
     hold_rows(&rows);
+}
+
+#[test]
+fn the_cidr_blocks_cfnetwork_matches() {
+    println!("--- CFNetwork, CIDR prefixes and host bits ---");
+    hold_rows(&[
+        (&["10.0.0.0/7"], "11.1.2.3", true),
+        (&["172.16.0.0/12"], "172.31.0.1", true),
+        (&["10.1.2.2/31"], "10.1.2.3", true),
+        (&["0.0.0.0/1"], "8.8.8.8", true),
+        (&["10.1.2.3/32"], "10.1.2.3", false),
+        (&["0.0.0.0/0"], "8.8.8.8", false),
+        (&["10.1.2.3/8"], "10.9.9.9", false),
+        (&["10.1.2.3/8"], "10.1.2.3", false),
+        (&["fe80::/10"], "[fe80::1]", false),
+        (&["2001:db8::/32"], "[2001:db8::1]", false),
+    ]);
+}
+
+fn cfnetwork_route(settings: &[(&str, CFType)], url: &str) -> Vec<String> {
+    cfnetwork_entries(settings, url)
+        .into_iter()
+        .map(|(kind, host, _)| format!("{kind} {host}"))
+        .collect()
+}
+
+fn cfnetwork_entries(settings: &[(&str, CFType)], url: &str) -> Vec<(String, String, String)> {
+    let pairs: Vec<(CFString, CFType)> = settings
+        .iter()
+        .map(|(key, value)| (CFString::new(key), value.clone()))
+        .collect();
+    let settings = CFDictionary::from_CFType_pairs(&pairs);
+    let text = CFString::new(url);
+    // SAFETY: as in `cfnetwork_bypasses`.
+    let url_ref = unsafe {
+        let raw =
+            CFURLCreateWithString(kCFAllocatorDefault, text.as_concrete_TypeRef(), ptr::null());
+        assert!(!raw.is_null(), "CFURLCreateWithString rejected {url}");
+        CFURL::wrap_under_create_rule(raw)
+    };
+    // SAFETY: as in `cfnetwork_bypasses`.
+    let proxies = unsafe {
+        let raw = CFNetworkCopyProxiesForURL(
+            url_ref.as_concrete_TypeRef(),
+            settings.as_concrete_TypeRef(),
+        );
+        assert!(
+            !raw.is_null(),
+            "CFNetworkCopyProxiesForURL returned NULL for {url}"
+        );
+        CFArray::<*const c_void>::wrap_under_create_rule(raw)
+    };
+    // SAFETY: the linked symbols are CFStrings for the life of the process.
+    let (type_key, host_key, script_key) = unsafe {
+        (
+            CFString::wrap_under_get_rule(kCFProxyTypeKey),
+            CFString::wrap_under_get_rule(kCFProxyHostNameKey),
+            CFString::wrap_under_get_rule(kCFProxyAutoConfigurationURLKey),
+        )
+    };
+    (0..proxies.len())
+        .map(|index| {
+            // SAFETY: `index` is below the count, and every element is a dictionary that
+            // the array owns and outlives this borrow.
+            let entry = unsafe {
+                let item = CFArrayGetValueAtIndex(proxies.as_concrete_TypeRef(), index);
+                assert!(!item.is_null(), "a NULL proxy entry for {url}");
+                CFDictionary::<CFString, CFType>::wrap_under_get_rule(item.cast())
+            };
+            let read = |key: &CFString| {
+                entry
+                    .find(key)
+                    .and_then(|value| value.downcast::<CFString>())
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string())
+            };
+            let script = entry
+                .find(&script_key)
+                .and_then(|value| value.downcast::<CFURL>())
+                .map_or_else(|| "-".to_owned(), |value| value.get_string().to_string());
+            (read(&type_key), read(&host_key), script)
+        })
+        .collect()
+}
+
+fn kind(symbol: CFStringRef) -> String {
+    // SAFETY: the linked symbols are CFStrings for the life of the process.
+    unsafe { CFString::wrap_under_get_rule(symbol) }.to_string()
+}
+
+fn hold_route(
+    label: &str,
+    settings: &[(&str, CFType)],
+    url: &str,
+    expected: &[(CFStringRef, &str)],
+) {
+    let route = cfnetwork_route(settings, url);
+    println!("ROUTE  {label:<34} {url:<40} -> {}", route.join(" | "));
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|(symbol, host)| format!("{} {host}", kind(*symbol)))
+        .collect();
+    assert_eq!(
+        route, expected,
+        "CFNetwork changed its route for {url} under {label}"
+    );
+}
+
+fn number(value: i64) -> CFType {
+    CFNumber::from(value).as_CFType()
+}
+
+fn text(value: &str) -> CFType {
+    CFString::new(value).as_CFType()
+}
+
+fn list(values: &[&str]) -> CFType {
+    let items: Vec<CFString> = values.iter().map(|value| CFString::new(value)).collect();
+    CFArray::from_CFTypes(&items).as_CFType()
+}
+
+#[test]
+fn exclude_simple_hostnames_set_to_off_values() {
+    println!("--- CFNetwork, ExcludeSimpleHostnames by value ---");
+    let values: [(&str, Option<CFType>); 5] = [
+        ("absent", None),
+        ("1", Some(number(1))),
+        ("0", Some(number(0))),
+        ("false", Some(CFBoolean::false_value().as_CFType())),
+        ("\"0\"", Some(text("0"))),
+    ];
+    // SAFETY: linked CFString symbols, alive for the process.
+    let (none, http) = unsafe { (kCFProxyTypeNone, kCFProxyTypeHTTP) };
+    for (label, value) in values {
+        let present = value.is_some();
+        let mut settings = vec![
+            ("HTTPEnable", number(1)),
+            ("HTTPProxy", text(PROXY_HOST)),
+            ("HTTPPort", number(PROXY_PORT)),
+        ];
+        if let Some(value) = value {
+            settings.push(("ExcludeSimpleHostnames", value));
+        }
+        for dest in ["localhost", "127.0.0.1", "[::1]", "simplehost", DOMAIN] {
+            let bypassed = present && dest != DOMAIN;
+            let expected = if bypassed {
+                (none, "-")
+            } else {
+                (http, PROXY_HOST)
+            };
+            hold_route(
+                &format!("ExcludeSimpleHostnames={label}"),
+                &settings,
+                &format!("http://{dest}/"),
+                &[expected],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_web_proxy_beside_a_pac_url() {
+    println!("--- CFNetwork, web proxy beside a PAC URL ---");
+    let excluded = format!("excluded.{DOMAIN}");
+    let http = [
+        ("HTTPEnable", number(1)),
+        ("HTTPProxy", text("127.0.0.11")),
+        ("HTTPPort", number(8080)),
+    ];
+    let https = [
+        ("HTTPSEnable", number(1)),
+        ("HTTPSProxy", text("127.0.0.12")),
+        ("HTTPSPort", number(8443)),
+    ];
+    let pac = [
+        ("ProxyAutoConfigEnable", number(1)),
+        (
+            "ProxyAutoConfigURLString",
+            text("http://127.0.0.1:9/proxy.pac"),
+        ),
+    ];
+    let exceptions = [("ExceptionsList", list(&[&excluded]))];
+    // SAFETY: linked CFString symbols, alive for the process.
+    let (auto, none, web, secure) = unsafe {
+        (
+            kCFProxyTypeAutoConfigurationURL,
+            kCFProxyTypeNone,
+            kCFProxyTypeHTTP,
+            kCFProxyTypeHTTPS,
+        )
+    };
+    let to_web = (web, "127.0.0.11");
+    let to_secure = (secure, "127.0.0.12");
+    let direct = (none, "-");
+    let urls = [
+        format!("http://{DOMAIN}/"),
+        format!("https://{DOMAIN}/"),
+        format!("http://{excluded}/"),
+        format!("https://{excluded}/"),
+        "http://localhost/".to_owned(),
+    ];
+    type Shape<'a> = (&'a str, Vec<(&'a str, CFType)>, [(CFStringRef, &'a str); 5]);
+    let shapes: [Shape; 5] = [
+        (
+            "http+pac",
+            [&http[..], &pac[..]].concat(),
+            [to_web, direct, to_web, direct, to_web],
+        ),
+        (
+            "http+pac+list",
+            [&http[..], &pac[..], &exceptions[..]].concat(),
+            [to_web, direct, direct, direct, direct],
+        ),
+        (
+            "http+https+pac+list",
+            [&http[..], &https[..], &pac[..], &exceptions[..]].concat(),
+            [to_web, to_secure, direct, direct, direct],
+        ),
+        (
+            "pac+list",
+            [&pac[..], &exceptions[..]].concat(),
+            [direct; 5],
+        ),
+        ("pac", pac.to_vec(), [direct; 5]),
+    ];
+    for (label, settings, beneath) in &shapes {
+        for (url, below) in urls.iter().zip(beneath) {
+            hold_route(label, settings, url, &[(auto, "-"), *below]);
+        }
+    }
+}
+
+#[test]
+fn auto_discovery_beside_a_pac_url_is_still_being_read() {
+    println!("--- CFNetwork, auto-discovery beside a PAC URL (still being read) ---");
+    let discovery = [("ProxyAutoDiscoveryEnable", number(1))];
+    let pac = [
+        ("ProxyAutoConfigEnable", number(1)),
+        (
+            "ProxyAutoConfigURLString",
+            text("http://127.0.0.1:9/proxy.pac"),
+        ),
+    ];
+    let http = [
+        ("HTTPEnable", number(1)),
+        ("HTTPProxy", text("127.0.0.11")),
+        ("HTTPPort", number(8080)),
+    ];
+    let shapes: [(&str, Vec<(&str, CFType)>); 4] = [
+        ("discovery", discovery.to_vec()),
+        ("discovery+pac", [&discovery[..], &pac[..]].concat()),
+        (
+            "discovery+pac+http",
+            [&discovery[..], &pac[..], &http[..]].concat(),
+        ),
+        ("discovery+http", [&discovery[..], &http[..]].concat()),
+    ];
+    for (label, settings) in &shapes {
+        for url in [format!("http://{DOMAIN}/"), format!("https://{DOMAIN}/")] {
+            let entries = cfnetwork_entries(settings, &url);
+            assert!(
+                !entries.is_empty(),
+                "CFNetworkCopyProxiesForURL returned an empty array for {url} under {label}"
+            );
+            for (kind, _, _) in &entries {
+                assert_ne!(kind, "-", "an entry with no kCFProxyTypeKey under {label}");
+            }
+            let shown: Vec<String> = entries
+                .iter()
+                .map(|(kind, host, script)| format!("{kind} {host} {script}"))
+                .collect();
+            println!("READ   {label:<34} {url:<40} -> {}", shown.join(" | "));
+        }
+    }
 }

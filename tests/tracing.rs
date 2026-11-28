@@ -1,26 +1,18 @@
-//! The `tracing` feature seen from outside the crate.
-//!
-//! The renderers and the secrecy invariant are unit tested in `src/trace.rs`, where a
-//! snapshot can be *constructed* with a password in it. What can only be checked from here
-//! is the wiring: that a real [`ProxyWatcher`] on this machine produces the events, and
-//! that the ones written **from the watcher thread** reach a subscriber too, which needs
-//! the global default rather than the thread-local one, and is therefore easy to get wrong.
-//!
-//! `tracing::subscriber::set_global_default` can only succeed once per process, so this
-//! file contains a single test.
-
 #![cfg(feature = "tracing")]
 
-use std::io;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use std::{fmt, io};
 
 use proxy_watch::{ProxyWatcher, WatchOptions};
+use tracing::field::{Field, Visit};
+use tracing::{Level, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 mod support;
 
-/// A `MakeWriter` that appends to a shared buffer.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -53,61 +45,107 @@ impl<'a> MakeWriter<'a> for Capture {
     }
 }
 
+#[derive(Debug)]
+struct Event {
+    level: Level,
+    target: String,
+    fields: BTreeMap<&'static str, String>,
+}
+
+impl Event {
+    fn is(&self, level: Level, names: &[&str]) -> bool {
+        self.level == level && names.iter().all(|name| self.fields.contains_key(name))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Event>>>);
+
+impl Recorder {
+    fn events(&self) -> MutexGuard<'_, Vec<Event>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Fields(BTreeMap<&'static str, String>);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() != "message" {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Recorder {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        self.events().push(Event {
+            level: *event.metadata().level(),
+            target: event.metadata().target().to_owned(),
+            fields: fields.0,
+        });
+    }
+}
+
+fn is_start(event: &Event) -> bool {
+    event.is(Level::DEBUG, &["debounce", "group_policy", "poll_interval"])
+}
+
 #[test]
 fn a_real_watcher_reports_its_lifecycle_and_its_first_snapshot() {
+    #[cfg(target_os = "linux")]
+    support::seed_a_configuration();
+
     let sink = Capture::default();
+    let recorder = Recorder::default();
     tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(sink.clone())
-            .finish(),
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(sink.clone()))
+            .with(recorder.clone()),
     )
     .expect("no other test in this binary installs a subscriber");
 
     let mut watcher = match ProxyWatcher::with_options(WatchOptions::new()) {
         Ok(watcher) => watcher,
-        // Linux with both desktop features off, or any unsupported target: there is
-        // nothing to watch, and the constructor says so rather than logging.
         Err(error) => {
             assert!(
-                sink.text().contains("starting a proxy watcher"),
+                recorder.events().iter().any(is_start),
                 "even a failed start is announced: {error}"
             );
+            if !cfg!(all(target_os = "linux", not(feature = "linux-kde"))) {
+                panic!("a build with a seeded backend must start a watcher: {error}");
+            }
             return;
         }
     };
 
-    // The first item is always the current configuration, and it is the one the
-    // `INFO` line above described.
     let _ = support::expect_config(&mut watcher, Duration::from_secs(2));
     drop(watcher);
 
-    let text = sink.text();
-    assert!(text.contains("starting a proxy watcher"), "{text}");
+    let events = recorder.events();
+    assert!(events.iter().any(is_start), "{events:?}");
+    let initial = events
+        .iter()
+        .find(|event| {
+            event.is(Level::INFO, &["current", "sources"]) && !event.fields.contains_key("previous")
+        })
+        .unwrap_or_else(|| panic!("no initial snapshot in {events:?}"));
     assert!(
-        text.contains("watching the system proxy configuration"),
-        "{text}"
+        ["direct", "manual(", "pac-inline(", "pac(", "wpad"]
+            .iter()
+            .any(|shape| initial.fields["current"].starts_with(shape)),
+        "{initial:?}"
     );
-    // Written from inside the watcher thread, which is why the subscriber is global.
-    assert!(text.contains("the watcher thread finished"), "{text}");
+    assert!(
+        events.iter().any(|event| event.is(Level::DEBUG, &[])
+            && event.fields.is_empty()
+            && event.target == "proxy_watch::watch"),
+        "no end of the watcher thread in {events:?}"
+    );
 
-    // Whatever this machine is configured with, a rendered summary is one of the five
-    // shapes `ModeSummary` produces (`direct` / `manual(` / `pac(` / `pac-inline(` /
-    // `wpad`) and never a `ProxyConfig` debug dump. The trailing `(` is what keeps the
-    // two PAC shapes apart: `current=pac(` is not a substring of `current=pac-inline(`,
-    // so the order of the list below does not matter.
+    let text = sink.text();
     assert!(!text.contains("ProxyConfig {"), "{text}");
     assert!(!text.contains("ProxyAuth {"), "{text}");
-    assert!(
-        [
-            "current=direct",
-            "current=manual(",
-            "current=pac-inline(",
-            "current=pac(",
-            "current=wpad"
-        ]
-        .iter()
-        .any(|shape| text.contains(shape)),
-        "{text}"
-    );
 }

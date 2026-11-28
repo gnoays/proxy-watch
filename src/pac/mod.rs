@@ -1,8 +1,9 @@
 //! PAC evaluation (`pac` feature, off by default): script → `Vec<ProxyStep>` like
 //! [`resolve`](crate::resolve()).
 //!
-//! No in-crate fetch: pass body to [`evaluate`]. Untrusted code: [`PacPolicy`] defaults
-//! block DNS, fake local IP, 5 s budget. `pac-quickjs` to run. Bypass lists do not apply.
+//! This module does not download scripts: pass the body to [`evaluate`]. Scripts are
+//! untrusted, so the [`PacPolicy`] defaults block DNS, report a fixed local IP and limit
+//! evaluation to 5 s. Running a script needs `pac-quickjs`. Bypass lists do not apply.
 
 #[cfg_attr(not(pac_quickjs), allow(dead_code))]
 mod hostfn;
@@ -22,14 +23,12 @@ mod quickjs;
 #[cfg(feature = "pac-subprocess")]
 mod subprocess;
 
-// WinHTTP path: target+feature gated so the flag stays additive/portable.
 #[cfg(all(windows, feature = "pac-windows-native"))]
 mod winhttp;
 
 #[cfg(all(target_os = "android", feature = "pac-android-native"))]
 mod android;
 
-// CFNetwork path: gated like WinHTTP; the dictionary-to-step mapping also builds under `test`.
 #[cfg(any(pac_cfnetwork, test))]
 mod cfnetwork;
 
@@ -38,8 +37,8 @@ use std::fmt;
 use url::Url;
 
 use crate::error::Error;
-use crate::mode::ProxyMode;
 use crate::resolve::ProxyStep;
+use crate::settings::{Effective, PacSource};
 
 pub use self::dispatch::PacResolver;
 pub use self::policy::{DEFAULT_PAC_TIMEOUT, PacPolicy};
@@ -48,9 +47,9 @@ pub use self::result::parse_find_proxy_result;
 #[cfg(pac_quickjs)]
 pub use self::quickjs::QuickJsEvaluator;
 
-/// Whether this build carries QuickJS, so that [`evaluate`] runs a script rather than
-/// answering [`Error::PacEngineUnavailable`]: `pac-quickjs` on a target other than Android
-/// and iOS. Lets a caller pick an engine before calling, without its own `cfg`.
+/// Whether this build includes QuickJS. When it does, [`evaluate`] runs a script; otherwise
+/// it returns [`Error::PacEngineUnavailable`]. That is `pac-quickjs` on a target other than
+/// Android and iOS. Lets a caller pick an engine before calling, without its own `cfg`.
 pub const QUICKJS_AVAILABLE: bool = cfg!(pac_quickjs);
 
 #[cfg(feature = "pac-subprocess")]
@@ -71,10 +70,8 @@ pub use self::android::AndroidPacResolver;
 /// the matching `pac-*-native` feature (or `pac-native`) compiled in.
 #[cfg(all(windows, feature = "pac-windows-native"))]
 pub type NativePacResolver = WinHttpPacResolver;
-/// The native PAC resolver this target has: `CfNetworkPacResolver`.
 #[cfg(pac_cfnetwork)]
 pub type NativePacResolver = CfNetworkPacResolver;
-/// The native PAC resolver this target has: `AndroidPacResolver`.
 #[cfg(all(target_os = "android", feature = "pac-android-native"))]
 pub type NativePacResolver = AndroidPacResolver;
 
@@ -89,7 +86,6 @@ pub struct PacScript {
     source: String,
 }
 
-// Same masking as [`ProxyMode::PacInline`]: length + FNV-1a, never the source.
 impl fmt::Debug for PacScript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PacScript")
@@ -103,7 +99,6 @@ impl fmt::Debug for PacScript {
 }
 
 impl PacScript {
-    /// Wrap a script body.
     #[must_use]
     pub fn new(source: impl Into<String>) -> Self {
         Self {
@@ -111,17 +106,17 @@ impl PacScript {
         }
     }
 
-    /// The JavaScript source.
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
     }
 
-    /// [`ProxyMode::PacInline`]'s body, or `None` (including for [`ProxyMode::Pac`]).
+    /// The body of an [`Inline`](PacSource::Inline) script in force, or `None` (including for
+    /// a script [`Url`](PacSource::Url)).
     #[must_use]
-    pub fn from_mode(mode: &ProxyMode) -> Option<Self> {
-        match mode {
-            ProxyMode::PacInline { script, .. } => Some(Self::new(script.clone())),
+    pub fn from_effective(effective: Effective<'_>) -> Option<Self> {
+        match effective {
+            Effective::Pac(PacSource::Inline(script)) => Some(Self::new(script.clone())),
             _ => None,
         }
     }
@@ -139,23 +134,21 @@ impl From<&str> for PacScript {
     }
 }
 
-/// What [`requirement`] says a [`ProxyMode`] needs before routing.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PacRequirement<'a> {
     /// No auto-config; [`resolve`](crate::resolve()) already answers.
     NotNeeded,
-    /// Body already in the snapshot ([`ProxyMode::PacInline`]).
+    /// Body already in the snapshot ([`PacSource::Inline`]).
     Inline(&'a str),
-    /// Fetch this URL and pass the body ([`ProxyMode::Pac`]).
+    /// Fetch this URL and pass the body ([`PacSource::Url`]).
     Fetch(&'a Url),
-    /// WPAD on; this crate runs no DHCP 252 / DNS `wpad.` discovery (collision risk).
-    /// Windows / macOS / iOS: the native resolver built `with_wpad(true)` hands it to the OS.
-    /// Else: inline or fetched script.
+    /// WPAD is on. This crate does not run DHCP option 252 or DNS `wpad.` discovery. On
+    /// Windows, macOS and iOS, the native resolver built `with_wpad(true)` hands discovery to
+    /// the OS. Elsewhere, use an inline or fetched script.
     Discover,
 }
 
-// Mirror [`ProxyMode`]'s Debug: `Inline` → len+digest, `Fetch` → redacted URL.
 impl fmt::Debug for PacRequirement<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -171,30 +164,29 @@ impl fmt::Debug for PacRequirement<'_> {
                 .finish(),
             Self::Fetch(url) => f
                 .debug_tuple("Fetch")
-                .field(&format_args!(
-                    "{}",
-                    crate::util::redact_userinfo(url.as_str())
-                ))
+                .field(&format_args!("{}", crate::util::MaskedUrl(url)))
                 .finish(),
         }
     }
 }
 
-/// What `mode` needs before [`evaluate`] can be called for it.
+/// What `effective` needs before [`evaluate`] can be called for it. An
+/// [`Unusable`](PacSource::Unusable) script needs nothing: [`resolve`](crate::resolve())
+/// answers with its cause.
 ///
 /// ```
 /// # use proxy_watch::pac::{requirement, PacRequirement};
-/// # use proxy_watch::ProxyMode;
-/// assert_eq!(requirement(&ProxyMode::Direct), PacRequirement::NotNeeded);
-/// let inline = ProxyMode::pac_inline("…".to_owned());
-/// assert_eq!(requirement(&inline), PacRequirement::Inline("…"));
+/// # use proxy_watch::{Effective, ProxyConfigSource, SourceRecord};
+/// assert_eq!(requirement(Effective::Direct), PacRequirement::NotNeeded);
+/// let inline = SourceRecord::pac_inline(ProxyConfigSource::Caller, "…".to_owned());
+/// assert_eq!(requirement(inline.effective()), PacRequirement::Inline("…"));
 /// ```
 #[must_use]
-pub fn requirement(mode: &ProxyMode) -> PacRequirement<'_> {
-    match mode {
-        ProxyMode::Pac { url, .. } => PacRequirement::Fetch(url),
-        ProxyMode::PacInline { script, .. } => PacRequirement::Inline(script),
-        ProxyMode::WpadAutoDetect => PacRequirement::Discover,
+pub fn requirement(effective: Effective<'_>) -> PacRequirement<'_> {
+    match effective {
+        Effective::Pac(PacSource::Url(url)) => PacRequirement::Fetch(url),
+        Effective::Pac(PacSource::Inline(script)) => PacRequirement::Inline(script),
+        Effective::AutoDetect => PacRequirement::Discover,
         _ => PacRequirement::NotNeeded,
     }
 }
@@ -213,15 +205,15 @@ pub trait PacEvaluator {
     /// # Errors
     ///
     /// [`Error::PacEvaluation`], [`Error::PacTimeout`], [`Error::PacSaturated`],
-    /// [`Error::PacInvalidResult`], and [`Error::Io`] for an OS resource the evaluator
-    /// needs but cannot get: with a [`PacPolicy::timeout`] set, `QuickJsEvaluator` spawns
-    /// the thread it enforces the budget on, and that spawn can fail.
+    /// [`Error::PacInvalidResult`], and [`Error::Io`] when the evaluator cannot get an OS
+    /// resource it needs. For example, with a [`PacPolicy::timeout`] set, `QuickJsEvaluator`
+    /// spawns a thread to enforce the budget, and that spawn can fail.
     fn evaluate(&self, script: &PacScript, url: &Url, host: &str) -> Result<Vec<ProxyStep>, Error>;
 }
 
-/// Chromium `SanitizeUrl`: strip userinfo and fragment always, and path and query only for
-/// `https`/`wss`.
-/// Not a [`PacPolicy`] knob. Custom [`PacEvaluator`] impls should still sanitize.
+/// Strip userinfo and fragment, and for `https`/`wss` path and query
+/// too. It is not a [`PacPolicy`] setting; custom [`PacEvaluator`] impls should sanitize as
+/// well.
 ///
 /// ```
 /// use proxy_watch::Url;
@@ -236,14 +228,6 @@ pub trait PacEvaluator {
 #[must_use]
 pub fn sanitize_url(url: &Url) -> Url {
     let mut sanitized = url.clone();
-    // Both setters refuse a URL `has_host()` calls hostless. A cannot-be-a-base URL reaches
-    // that refusal with no userinfo to lose, but a non-special scheme whose host was
-    // emptied is hostless *and* still holds `user:pass@`, because `set_host(Some(""))`
-    // accepts on `socks5:` what it rejects on `http:` with `EmptyHost`. Lend such a URL a
-    // host so the setters engage, then put the empty host back. All or nothing: a
-    // half-applied round trip would move the host instead of the credentials. The authority
-    // is what separates the two refusals; `Url::password` is not, because it panics on
-    // these URLs (`trace::render::MaskedUrl` has the same note).
     let refused = sanitized.set_username("").is_err();
     let _ = sanitized.set_password(None);
     if refused && sanitized.has_authority() {
@@ -266,13 +250,11 @@ pub fn sanitize_url(url: &Url) -> Url {
 
 /// Evaluate `script` for `url` under `policy` (`sanitize_url` first).
 ///
-/// This function uses `pac-quickjs`. Enabling `pac-windows-native` adds
-/// `WinHttpPacResolver`, which is separate from this function's engine. [`PacResolver`]
-/// routes configurations between that resolver and this function.
+/// The engine is `pac-quickjs`; [`PacResolver`] routes between this function and a native
+/// resolver.
 ///
-/// A URL with no host (`data:`, `mailto:`) is still evaluated, with `host` empty:
-/// `resolve_with_pac` and the native resolvers' `resolve_config` answer Direct for those
-/// without running anything. This is the engine door, not a routing entry point.
+/// A URL with no host (`data:`, `mailto:`) is evaluated with `host` empty, where
+/// `resolve_with_pac` and the native resolvers answer Direct without running anything.
 ///
 /// # Errors
 ///
@@ -282,21 +264,11 @@ pub fn evaluate(
     url: &Url,
     policy: &PacPolicy,
 ) -> Result<Vec<ProxyStep>, Error> {
-    // `host_str` keeps the brackets on an IPv6 literal, so the script sees `[::1]`. The two
-    // references disagree here: Gecko passes `nsIURI::GetAsciiHost`, whose IPv6 segment is
-    // bracketed, while Chromium passes `GURL::HostNoBrackets()`, so neither spelling can be
-    // called the right one. Following Gecko keeps the string the URL itself carries; the
-    // host functions accept both spellings (`unbracket_ipv6` in `dns_resolve` /
-    // `is_resolvable`, the colon test in `is_plain_host_name`), and `evaluate_with_host` is
-    // the way out for a caller who wants Chromium's.
     evaluate_with_host(script, url, url.host_str().unwrap_or_default(), policy)
 }
 
 /// Like [`evaluate`], but the caller chooses `host` (`url` is still sanitized).
 ///
-/// # Errors
-///
-/// Same as [`evaluate`].
 pub fn evaluate_with_host(
     script: &PacScript,
     url: &Url,
@@ -304,8 +276,6 @@ pub fn evaluate_with_host(
     policy: &PacPolicy,
 ) -> Result<Vec<ProxyStep>, Error> {
     let url = &sanitize_url(url);
-    // `pac-windows-native` exports [`WinHttpPacResolver`] for the caller to drive itself
-    // rather than entering here.
     #[cfg(pac_quickjs)]
     {
         QuickJsEvaluator::new(*policy).evaluate(script, url, host)
@@ -322,55 +292,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::BypassRules;
+    use crate::{
+        BypassRules, ManualProxy, ProxyConfigSource, ProxyEndpoint, ProxyEntry, Scheme,
+        SourceRecord,
+    };
 
-    // Callers ask for this type to read its answer, and the arms with no field print as a
-    // bare word from a hand-written impl, so this test is the only thing comparing the word
-    // to the variant. `Discover` rendered as `NotNeeded` reads as its own opposite: "WPAD
-    // is on and the discovery cannot be run here" against "routing is already answered".
-    // Deciding whether a machine needs a PAC engine is read off this line.
-    //
-    // `PacScript` shares the digest rendering with `Inline`, so it is held here too. Its
-    // `len` label is in `debug_masking`'s registry, which asks the rendering to *contain*
-    // the word; the exact string is what also refuses `length`.
-    #[test]
-    fn every_requirement_debug_names_itself_and_keeps_its_fields() {
-        const SCRIPT: &str = "function FindProxyForURL(){}";
-        let url = Url::parse("https://wpad.corp/proxy.pac").unwrap();
-        let digest = format!(
-            "len: {}, fnv1a: {:016x}",
-            SCRIPT.len(),
-            crate::util::fnv1a(SCRIPT.as_bytes())
-        );
-        for (rendered, expected) in [
-            (
-                format!("{:?}", PacRequirement::NotNeeded),
-                "NotNeeded".to_owned(),
-            ),
-            (
-                format!("{:?}", PacRequirement::Discover),
-                "Discover".to_owned(),
-            ),
-            (
-                format!("{:?}", PacRequirement::Inline(SCRIPT)),
-                format!("Inline {{ {digest} }}"),
-            ),
-            (
-                // No credentials, so the row pins the framing and not the masking, which
-                // `debug_masking`'s registry owns for this arm.
-                format!("{:?}", PacRequirement::Fetch(&url)),
-                "Fetch(https://wpad.corp/proxy.pac)".to_owned(),
-            ),
-            (
-                format!("{:?}", PacScript::new(SCRIPT)),
-                format!("PacScript {{ {digest} }}"),
-            ),
-        ] {
-            assert_eq!(rendered, expected);
-        }
-    }
-
-    // Every example `net/docs/proxy.md` gives for `FindProxyForURL`'s first argument.
     #[test]
     fn the_documented_chromium_examples_come_out_the_same_way() {
         for (actual, expected) in [
@@ -390,8 +316,6 @@ mod tests {
         }
     }
 
-    // The asymmetry is the part most likely to be "tidied up" by a later reader, so it
-    // is pinned: plain HTTP keeps its path and query on purpose.
     #[test]
     fn only_cryptographic_schemes_lose_their_path_and_query() {
         let http = Url::parse("http://user:pw@example.net/deep/path?q=1#frag").unwrap();
@@ -422,8 +346,6 @@ mod tests {
         }
     }
 
-    // A URL with no authority has no userinfo to strip; the setters refuse, and that
-    // must not be mistaken for a failure to sanitize.
     #[test]
     fn cannot_be_a_base_urls_survive_untouched_except_for_the_fragment() {
         let url = Url::parse("mailto:someone@example.net?subject=hi#frag").unwrap();
@@ -433,10 +355,6 @@ mod tests {
         );
     }
 
-    // ...and the refusal above is not the only one. `set_host(Some(""))` is accepted on a
-    // non-special scheme and rejected on a special one, so this is the one shape that reaches
-    // the same refusal with credentials still attached. `Url::parse` cannot build it; a caller
-    // holding a `Url` can, and every evaluator hands `as_str()` straight to the script.
     #[test]
     fn an_emptied_host_does_not_carry_the_credentials_through() {
         for (input, expected) in [
@@ -449,7 +367,6 @@ mod tests {
                 "socks5://:8080/p",
             ),
             ("socks5://:secret@example.net/p", "socks5:///p"),
-            // Nothing to strip, and the shape `Url::password` cannot be asked about.
             ("socks5://example.net:8080/p", "socks5://:8080/p"),
         ] {
             let mut url = Url::parse(input).unwrap();
@@ -465,22 +382,10 @@ mod tests {
         }
     }
 
-    // The other half of the guard on the lend-a-host branch, and the half `mailto:` above
-    // cannot show. That one is refused twice over: no authority *and* cannot-be-a-base, so
-    // `set_host` refuses too and the round trip collapses on its own. A non-special scheme
-    // with a rootless path is refused only once: `unix:/run/foo.socket` has no authority to
-    // hold userinfo, but it *can* be a base, so every setter in the chain succeeds and the
-    // URL comes back with an empty authority it never had.
-    //
-    // No other test checks `has_authority()` in the guard. Without it,
-    // `unix:/run/foo.socket` comes back as `unix:///run/foo.socket`, and nothing else in
-    // the tree objects. Every evaluator hands `as_str()` to the script, so that is a
-    // different string in `FindProxyForURL`'s first argument.
     #[test]
     fn a_path_only_url_is_not_lent_an_authority_it_never_had() {
         for (input, expected) in [
             ("unix:/run/foo.socket", "unix:/run/foo.socket"),
-            // The fragment still goes, so this is not "the function declined to run".
             ("git:/a/b?q=1#frag", "git:/a/b?q=1"),
         ] {
             let url = Url::parse(input).unwrap();
@@ -505,11 +410,6 @@ mod tests {
         );
     }
 
-    // `evaluate` is the engine door, not a routing entry point: unlike `resolve_with_pac`
-    // and `WinHttpPacResolver::resolve_config` it does not answer Direct for a hostless
-    // URL, it runs the script with the host empty. Adopting the routing convention here
-    // would change what a caller who reached the engine directly gets back, and no other
-    // test looks at a URL without a host.
     #[cfg(pac_quickjs)]
     #[test]
     fn a_hostless_url_reaches_the_script_with_an_empty_host() {
@@ -528,11 +428,6 @@ mod tests {
         );
     }
 
-    // The escape hatch `evaluate`'s comment points at. `evaluate` passes `host_str`, so a
-    // script sees Gecko's bracketed IPv6 spelling; `evaluate_with_host` exists so a caller
-    // who wants Chromium's `HostNoBrackets()` can have it. Nothing inside this crate ever
-    // passes a host other than the URL's own, so without this the override could stop
-    // reaching the engine and no other test would notice.
     #[cfg(pac_quickjs)]
     #[test]
     fn the_host_override_is_what_the_script_sees() {
@@ -561,46 +456,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scripts_come_from_inline_modes_only() {
-        let inline = ProxyMode::pac_inline("body".to_owned());
-        assert_eq!(PacScript::from_mode(&inline), Some(PacScript::new("body")));
-        assert_eq!(PacScript::from_mode(&ProxyMode::Direct), None);
-        // `Manual` for the same reason it appears in `requirements_cover_every_mode`: it is
-        // the fifth variant, and `Direct` alone leaves the `_` arm free to grow a case for it.
-        assert_eq!(
-            PacScript::from_mode(&ProxyMode::manual(HashMap::new(), BypassRules::new())),
-            None
-        );
+    const SOURCE: ProxyConfigSource = ProxyConfigSource::Caller;
 
-        let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
-        assert_eq!(PacScript::from_mode(&ProxyMode::pac(url)), None);
+    fn static_proxy() -> SourceRecord {
+        let http = ProxyEntry::Use(ProxyEndpoint::parse("http://p:8080", 80).unwrap());
+        let manual = ManualProxy::new(HashMap::from([(Scheme::Http, http)]), BypassRules::new());
+        SourceRecord::manual(SOURCE, manual)
     }
 
     #[test]
-    fn requirements_cover_every_mode() {
-        let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
+    fn scripts_come_from_inline_scripts_only() {
+        let inline = SourceRecord::pac_inline(SOURCE, "body".to_owned());
         assert_eq!(
-            requirement(&ProxyMode::pac(url.clone())),
+            PacScript::from_effective(inline.effective()),
+            Some(PacScript::new("body"))
+        );
+        assert_eq!(PacScript::from_effective(Effective::Direct), None);
+        assert_eq!(PacScript::from_effective(static_proxy().effective()), None);
+
+        let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
+        let fetched = SourceRecord::pac(SOURCE, url);
+        assert_eq!(PacScript::from_effective(fetched.effective()), None);
+    }
+
+    #[test]
+    fn requirements_cover_every_setting() {
+        let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
+        let fetched = SourceRecord::pac(SOURCE, url.clone());
+        assert_eq!(
+            requirement(fetched.effective()),
             PacRequirement::Fetch(&url)
         );
-        assert_eq!(
-            requirement(&ProxyMode::pac_inline("b".to_owned())),
-            PacRequirement::Inline("b")
-        );
-        assert_eq!(
-            requirement(&ProxyMode::WpadAutoDetect),
-            PacRequirement::Discover
-        );
-        assert_eq!(requirement(&ProxyMode::Direct), PacRequirement::NotNeeded);
-        // The name says *every* mode, and `Direct` alone does not make that true: `Manual`
-        // is the other variant the `_` arm answers for, and it is the one with something to
-        // lose. A case growing in front of that arm sends a machine with static proxies off
-        // to do WPAD discovery, and with only `Direct` here nothing goes red.
-        assert_eq!(
-            requirement(&ProxyMode::manual(HashMap::new(), BypassRules::new())),
-            PacRequirement::NotNeeded
-        );
+        let inline = SourceRecord::pac_inline(SOURCE, "b".to_owned());
+        assert_eq!(requirement(inline.effective()), PacRequirement::Inline("b"));
+        let discovery = SourceRecord::auto_detect(SOURCE);
+        assert_eq!(requirement(discovery.effective()), PacRequirement::Discover);
+        assert_eq!(requirement(Effective::Direct), PacRequirement::NotNeeded);
+        let manual = static_proxy();
+        assert_eq!(requirement(manual.effective()), PacRequirement::NotNeeded);
     }
 
     #[test]

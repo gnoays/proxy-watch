@@ -1,6 +1,6 @@
 //! `pac_quickjs` is the `pac-quickjs` feature on every target but Android and iOS, where
 //! `rquickjs-sys` ships no bindings and the feature builds without an engine. The library's
-//! own code tests this cfg, never the feature.
+//! own code tests this cfg, not the feature.
 //!
 //! `pac_cfnetwork` is `pac-macos-native` on macOS or `pac-ios-native` on iOS: one CFNetwork
 //! implementation behind two per-OS features.

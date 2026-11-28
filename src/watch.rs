@@ -1,6 +1,5 @@
-//! Public watcher façade: [`ProxyWatcher`], [`WatchOptions`]. Platform backend on a dedicated thread.
-
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,26 +8,19 @@ use std::time::Duration;
 
 use futures_core::Stream;
 
-use crate::config::{ProxyConfig, ProxyConfigSource};
+use crate::config::{ProxyConfig, ProxyConfigSource, ProxyStore};
 use crate::error::Error;
 use crate::sys;
 
 /// The default debounce window (200 ms).
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 
-// The shortest [`WatchOptions::poll_interval`] any backend will wait for.
 pub(crate) const MIN_POLL_INTERVAL: Duration = DEFAULT_DEBOUNCE;
 
-// Cap [`WatchOptions::debounce`] at a day because `Instant::now() + debounce` panics on
-// overflow, and a day already exceeds any useful coalescing window.
 pub(crate) const MAX_DEBOUNCE: Duration = Duration::from_secs(24 * 60 * 60);
 
-// Cap undelivered items at 1024 each time [`Shared::emit`] trims, oldest first; a failure
-// arriving after the trim can hold one more until the next snapshot. Snapshots fold into
-// one another, so what this bounds is the number of undelivered failures.
 const MAX_QUEUED_CHANGES: usize = 1024;
 
-// Clamp a caller-supplied poll interval to [`MIN_POLL_INTERVAL`] so no backend can spin.
 #[cfg_attr(
     not(any(windows, target_os = "macos", target_os = "linux")),
     allow(dead_code)
@@ -46,8 +38,16 @@ pub(crate) fn effective_poll_interval(requested: Duration) -> Duration {
     }
 }
 
-// Clamp a caller-supplied debounce window to [`MAX_DEBOUNCE`] so no backend can panic
-// computing its deadline.
+pub(crate) const MAX_POLL_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", target_os = "ios")),
+    allow(dead_code)
+)]
+pub(crate) fn poll_wait(requested: Duration) -> Duration {
+    effective_poll_interval(requested).min(MAX_POLL_WAIT)
+}
+
 #[cfg_attr(
     not(any(windows, target_os = "macos", target_os = "linux")),
     allow(dead_code)
@@ -82,46 +82,40 @@ pub(crate) fn effective_debounce(requested: Duration) -> Duration {
 #[non_exhaustive]
 pub struct WatchOptions {
     /// Debounce before re-read (default [`DEFAULT_DEBOUNCE`]); anything over 24 h is
-    /// lowered to it.
-    ///
-    /// A *fixed* window, not a sliding one: it opens on the first change, and further
-    /// changes inside it are folded into the same emission rather than pushing it back.
-    /// The wait after a change is therefore bounded by this value however long the storm
-    /// of changes behind it lasts.
+    /// lowered to it. A fixed window from the first change, so a storm of changes does not
+    /// push the re-read back.
     pub debounce: Duration,
 
     /// Also read and watch per-machine group policy (default `true`; Windows only).
     ///
-    /// No failure of this source can fail a read (the machine's WinHTTP default is the
-    /// other source with that property). Whatever goes wrong here (an HKLM key this process
-    /// cannot read, a policy `AutoConfigURL` this crate refuses as malformed) is reported
-    /// as no policy, and [`ProxyConfig::fallbacks`] records that something went wrong
-    /// without saying what. A [`ProxyConfigSource::GroupPolicy`] entry is never
-    /// [`effective`](ProxyConfig::effective) (see that variant for the measurement), so
-    /// failing the whole read on its account would refuse a machine whose per-user store
-    /// answers well. A value stored under a type the key's own name does not carry is not a
-    /// failure at all: a `ProxyEnable` written as a `REG_SZ` rather than the documented
-    /// `REG_DWORD` reads like one that was never written, and the policy is reported as
-    /// absent.
+    /// A failure of this source does not fail a read. The machine's WinHTTP default is the
+    /// other source that behaves this way. A failure here (an HKLM key this process cannot
+    /// read) leaves no policy entry, and [`ProxyConfig::unreadable`] lists `GroupPolicy`. A
+    /// policy `AutoConfigURL` that does not parse is read: its record holds
+    /// [`PacSource::Unusable`](crate::PacSource::Unusable). A
+    /// [`ProxyConfigSource::GroupPolicy`] entry is not [`effective`](ProxyConfig::effective).
+    /// A value stored with a registry type other than the documented one is not a failure: a `ProxyEnable` written as `REG_SZ` instead of the documented
+    /// `REG_DWORD` is read as unset, and the policy is reported as absent.
     ///
-    /// The key is watched because it holds one value Windows *does* act on
-    /// (`ProxySettingsPerUser`, the only one `inetres.admx` defines there) and switching it
-    /// changes what `WinHttpGetIEProxyConfigForCurrentUser` returns, so a change under this
-    /// key can change the effective configuration even though nothing under it is ever the
-    /// effective configuration.
+    /// A change under this key can change the effective configuration (`ProxySettingsPerUser`
+    /// changes what `WinHttpGetIEProxyConfigForCurrentUser` returns). With this off, such a
+    /// change is picked up only by
+    /// [`poll_interval`](Self::poll_interval) or [`ProxyWatcher::poll_now`].
     pub watch_group_policy: bool,
 
     /// Timer re-read in addition to notifications. Anything under 200 ms is raised to
-    /// 200 ms. A long interval is shortened so that the wait it becomes is finite, by a
-    /// ceiling that differs per platform: 24 h on Linux, Android and iOS, an hour on macOS,
-    /// and on Windows the longest wait the OS call accepts, `u32::MAX - 1` ms (about 49
-    /// days).
+    /// 200 ms. A long interval is capped, and the cap differs per
+    /// platform: 24 h on Linux, Android and iOS, an hour on macOS, and on Windows the longest
+    /// wait the OS call accepts, `u32::MAX - 1` ms (about 49 days).
     ///
-    /// It also decides how a notification route that will not arm reaches the caller. With
-    /// no interval set, the platform's primary route failing to arm is fatal:
-    /// [`ProxyWatcher::with_options`] returns [`Error::Io`], naming this option as the fix.
-    /// With one set, that same failure only reaches [`WatchHealth::degraded`], on a watcher
-    /// that starts. Every other route degrades either way.
+    /// It also decides what happens when a notification route cannot start. With no interval
+    /// set, a failure of the platform's primary route is fatal:
+    /// [`ProxyWatcher::with_options`] returns [`Error::Io`], which names this option as the
+    /// fix. With an interval set, the same failure is only reported in
+    /// [`WatchHealth::degraded`], and the watcher starts. A failure of any other route is
+    /// reported in `degraded` in both cases, and so are a GNOME process that cannot reach
+    /// the session bus and a missing per-user Windows `Internet Settings` key: the watcher
+    /// starts without an interval too.
     pub poll_interval: Option<Duration>,
 }
 
@@ -132,7 +126,6 @@ impl Default for WatchOptions {
 }
 
 impl WatchOptions {
-    /// Default: 200 ms debounce, group policy on, polling off.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -142,22 +135,18 @@ impl WatchOptions {
         }
     }
 
-    /// Set the debounce window (builder style).
     #[must_use]
     pub const fn with_debounce(mut self, debounce: Duration) -> Self {
         self.debounce = debounce;
         self
     }
 
-    /// Enable or disable reading and watching per-machine group policy (builder style).
     #[must_use]
     pub const fn with_group_policy(mut self, watch: bool) -> Self {
         self.watch_group_policy = watch;
         self
     }
 
-    /// Set or clear the polling interval (see [`WatchOptions::poll_interval`]).
-    ///
     /// ```
     /// use proxy_watch::WatchOptions;
     /// use std::time::Duration;
@@ -172,7 +161,6 @@ impl WatchOptions {
     }
 }
 
-// Fail-soft outcome for establishing one change-notification route.
 #[cfg_attr(
     not(any(
         windows,
@@ -186,15 +174,11 @@ impl WatchOptions {
     allow(dead_code)
 )]
 pub(crate) enum WatchFailSoft<T> {
-    // Route established (may still be "nothing to watch", e.g. missing courtesy path).
     Live(T),
-    // Non-fatal: log at `WARN` and continue without it.
     Degraded(Error),
-    // Fatal: caller has no other way to learn of later changes.
     Fatal(Error),
 }
 
-// Leading + no poll → Fatal; otherwise a failed establish is Degraded.
 #[cfg_attr(
     not(any(
         windows,
@@ -219,11 +203,6 @@ pub(crate) fn watch_fail_soft<T>(
     }
 }
 
-// [`watch_fail_soft`] for a route that needs the same platform access every read needs.
-// When `reachable` fails the reads fail the same way, so polling would carry nothing: that
-// error goes out unchanged, neither softened nor given the `poll_interval` advice
-// [`fatal_watch_error`] adds for a route that failed alone. `establish` runs only after
-// `reachable` passes.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn watch_fail_soft_reachable<T>(
     reachable: impl FnOnce() -> Result<(), Error>,
@@ -235,7 +214,6 @@ pub(crate) fn watch_fail_soft_reachable<T>(
     Ok(watch_fail_soft(leading, poll_interval, establish()))
 }
 
-// [`Error::Io`] for a fatal route failure; names the fix (`poll_interval`).
 #[cfg_attr(
     not(any(
         windows,
@@ -259,116 +237,102 @@ pub(crate) fn fatal_watch_error(what: &str, why_no_fallback: &str, source: Error
     )
 }
 
-// Backend report of change-notification routes after construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackendHealth {
-    // See [`WatchHealth::degraded`].
-    pub(crate) degraded: Vec<ProxyConfigSource>,
-    // See [`WatchHealth::has_live_notifications`].
+    pub(crate) degraded: Vec<ProxyStore>,
     pub(crate) has_live_notifications: bool,
 }
 
 /// Liveness of change-notification routes ([`ProxyWatcher::health`]).
 ///
-/// **`degraded`:** route is not delivering; set [`WatchOptions::poll_interval`].
+/// **`degraded`:** route is not delivering; set [`WatchOptions::poll_interval`]. A
+/// [`GSettings`](crate::ProxyStore::GSettings) entry from a process with no session
+/// bus is the exception: polling there sees a change only while the process's
+/// `XDG_RUNTIME_DIR` is the desktop session's, and re-reads its first values otherwise.
 /// **`is_frozen`:** nothing arrives on its own (no route and no poll, or a stopped
 /// thread). [`ProxyWatcher::poll_now`] still delivers until the thread stops.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchHealth {
-    /// Routes that could not be established, or that were established and later lost. An
-    /// entry names the source a dead route stops reporting on, which is not always the
-    /// store the reader opens; a source that is not configured here is nothing to watch
-    /// rather than a failed watch, and is not listed. Windows is the exception: a missing
-    /// per-user `Internet Settings` key lists
-    /// [`Registry`](crate::ProxyConfigSource::Registry), because a key created later has no
-    /// notification armed on it. Do not expect every entry to appear in
-    /// [`ProxyConfig::sources`](crate::ProxyConfig::sources): notification routes are per
-    /// store, so a lost `kioslaverc` watch is reported as
-    /// [`Kioslaverc`](crate::ProxyConfigSource::Kioslaverc) even on a machine whose
-    /// `ProxyType = 4` makes that store report
-    /// [`KioslavercEnv`](crate::ProxyConfigSource::KioslavercEnv). Only ever grows: a
-    /// source that degrades stays listed for the life of the watcher, the same one-way
-    /// shape as [`has_live_notifications`](Self::has_live_notifications).
-    pub degraded: Vec<ProxyConfigSource>,
-    /// At least one native notification route is still live. Starts from what was
-    /// established at construction and only ever falls to `false`, once every route is
-    /// gone. A backend thread that stopped is reported by [`stopped`](Self::stopped)
-    /// instead; that is not a statement about the routes.
+    /// Stores whose notification route could not be established or was lost. Entries are
+    /// added, not removed, and a store need not appear in
+    /// [`ProxyConfig::sources`](crate::ProxyConfig::sources). An unconfigured store is not
+    /// listed, except where a location created later is not watched: a missing per-user
+    /// Windows `Internet Settings` key, listed as [`Registry`](crate::ProxyStore::Registry),
+    /// and a missing first XDG configuration directory beside a later one, listed as
+    /// [`Kioslaverc`](crate::ProxyStore::Kioslaverc).
+    /// [`Portal`](crate::ProxyStore::Portal), [`Env`](crate::ProxyStore::Env),
+    /// [`CfNetworkSystemSettings`](crate::ProxyStore::CfNetworkSystemSettings) and
+    /// [`Caller`](crate::ProxyStore::Caller) have no route and are not listed. Compare a
+    /// record with [`is_degraded`](Self::is_degraded).
+    pub degraded: Vec<ProxyStore>,
+    /// At least one native notification route is live. Once `false`, it stays `false`; a
+    /// stopped thread is reported by [`stopped`](Self::stopped) instead.
     pub has_live_notifications: bool,
-    /// Poll interval copied from [`WatchOptions::poll_interval`] at construction: what the
-    /// caller asked for, not the floor a shorter request is raised to before any backend
-    /// uses it. The floor is never reported, because this field says whether polling was
-    /// asked for and [`stopped`](Self::stopped) says whether the request is still met.
+    /// [`WatchOptions::poll_interval`] as requested, before it is raised to the floor.
     pub poll_interval: Option<Duration>,
-    /// The backend thread has stopped, so `poll_interval` no longer has any effect: the
-    /// polling this type reports happens *on* that thread. The stream ends with `None`
-    /// once drained, but a caller that only reads health would otherwise keep waiting.
+    /// The backend thread has stopped, so the `poll_interval` timer has stopped too. The
+    /// stream ends with `None` once drained.
     pub stopped: bool,
 }
 
 impl WatchHealth {
-    /// Every route is delivering: nothing degraded, at least one live native
-    /// notification, and a backend thread still running to serve them. A
-    /// [`stopped`](Self::stopped) thread is never fully live, whatever the routes
-    /// reported while it ran.
+    /// Whether the route of the store `source` reads is in [`degraded`](Self::degraded).
+    #[must_use]
+    pub fn is_degraded(&self, source: ProxyConfigSource) -> bool {
+        self.degraded.contains(&source.store())
+    }
+
+    /// Nothing degraded, a live native notification, and a running thread.
     #[must_use]
     pub fn is_fully_live(&self) -> bool {
         !self.stopped && self.degraded.is_empty() && self.has_live_notifications
     }
 
     /// No live native notification and no [`WatchOptions::poll_interval`], or a
-    /// [`stopped`](Self::stopped) thread, which takes the polling with it.
+    /// [`stopped`](Self::stopped) thread.
     #[must_use]
     pub fn is_frozen(&self) -> bool {
         self.stopped || (!self.has_live_notifications && self.poll_interval.is_none())
     }
 }
 
-/// One internally consistent observation of a watcher.
-///
-/// [`ProxyWatcher::current`] and [`ProxyWatcher::health`] remain convenient independent
-/// reads. Use [`ProxyWatcher::state`] when the configuration and liveness must describe
-/// the same instant: both halves are copied while holding the watcher's shared mutex once.
+/// Configuration and health from one observation of a watcher ([`ProxyWatcher::state`]).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchState {
-    /// Most recent proxy configuration.
     pub config: ProxyConfig,
     /// Route and backend-thread liveness at the same observation point.
     pub health: WatchHealth,
 }
 
-/// Stream item of [`ProxyWatcher`]: a state snapshot or a failed re-read, each stamped
-/// with the watcher's [`WatchState`] as it stood at delivery.
-///
-/// A snapshot arrives when the configuration changed, when the health changed, or both, so
-/// a lost notification route reaches a subscriber rather than only
-/// [`ProxyWatcher::health`].
+/// Stream item of [`ProxyWatcher`]: a state snapshot or a failed re-read.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum WatchEvent {
     /// The configuration, the liveness of the routes, or both moved.
     ///
-    /// Consecutive undelivered snapshots fold into the newest one, so a subscriber that
-    /// stops polling loses the history between snapshots, never the current answer.
+    /// Consecutive undelivered snapshots fold into the newest one: a subscriber that stops
+    /// polling loses history but not the current answer.
     #[non_exhaustive]
     Snapshot {
         /// Configuration and liveness at delivery.
         state: WatchState,
     },
-    /// Re-reading the OS settings failed. This does not end the subscription.
+    /// Re-reading the OS settings failed. This does not end the subscription, except when
+    /// the backend thread panicked or, on Windows, could not wait on its registry
+    /// notifications or lost its HKCU notification with no
+    /// [`poll_interval`](WatchOptions::poll_interval): that error is followed by a snapshot
+    /// reporting [`WatchHealth::stopped`], then `None`.
     ///
-    /// Nothing is guaranteed to follow, and no event reports the recovery. If the next
-    /// successful read returns the same configuration and no route changed, the equality
-    /// skip publishes nothing, and [`ProxyWatcher::current`] and [`ProxyWatcher::state`]
-    /// return what they returned before the failure, `captured_at` included, so there is
-    /// nothing to wait for: what they hold is what that read agreed with. A
-    /// [`Snapshot`](Self::Snapshot) does follow whenever the configuration or the health
-    /// moved.
+    /// A failure replaces an undelivered failure at the end of the queue. A newer snapshot
+    /// moves to the end, so two failures read with a snapshot between them can arrive back
+    /// to back.
+    ///
+    /// No event reports recovery: a later read that finds nothing changed publishes nothing,
+    /// and [`ProxyWatcher::state`] keeps what it held before the failure.
     #[non_exhaustive]
     Error {
-        /// Why the re-read failed.
         error: Error,
         /// Liveness at delivery, and the last configuration that did read cleanly.
         state: WatchState,
@@ -385,11 +349,9 @@ impl WatchEvent {
     }
 }
 
-// Fold runtime additions into construction-time [`WatchHealth`] (dedupe; one-way live→false).
-// `poll_interval` stays as requested even once `stopped`, which reports that it is not met.
 fn merge_runtime_health(
     construction: &WatchHealth,
-    runtime_degraded: Vec<ProxyConfigSource>,
+    runtime_degraded: Vec<ProxyStore>,
     runtime_no_live_notifications: bool,
     stopped: bool,
 ) -> WatchHealth {
@@ -408,35 +370,20 @@ fn merge_runtime_health(
     }
 }
 
-/// Read the OS proxy configuration once, without starting a watcher.
+/// Read the OS proxy configuration once, without starting a watcher. Works where
+/// [`ProxyWatcher::new`] fails because no notification route is available.
 ///
-/// The read [`ProxyWatcher::new`] performs during construction, on its own: no thread is
-/// spawned and no change-notification route is registered. A machine where notifications
-/// cannot be armed makes `ProxyWatcher::new` fail while its settings are still readable,
-/// and this call returns them.
+/// Blocking: on macOS a `configd` that is still starting is retried for five seconds, and
+/// in a Linux sandbox each portal `Lookup` times out after five seconds. Do not call it on a
+/// request path.
 ///
-/// Nothing here is watched, so nothing reports a later change; call it again.
-///
-/// Blocking, and not always briefly. The macOS and Linux backends wait on a system service
-/// that can be absent: on macOS a `configd` that is still coming up is retried for five
-/// seconds before this gives up, and inside a Linux sandbox each portal `Lookup` is
-/// bounded at five seconds too. That bound is per call, and a sandboxed read asks five
-/// questions: one unanswered `Lookup` ends the read at five seconds, but five answers
-/// that each arrive just inside the bound hold it for twenty-five. Neither is the ordinary
-/// case, but keep this call off a request path that expects syscall latency.
-///
-/// A Linux read consults both desktop stores, and an error from the one that is *not*
-/// leading this session is softened to "absent" rather than failing the call: a
-/// malformed `kioslaverc` should not break a GNOME session. So a success can be missing a
-/// source that exists, and without the `tracing` feature nothing says so. The softening
-/// holds only while the leading store is itself configured, which is what makes the
-/// missing source one that could not have changed the answer. When the leading store is
-/// unset, the store that failed *was* the effective one, and the error is returned rather
-/// than reported as a `Direct` nothing measured.
+/// On Linux, `XDG_CURRENT_DESKTOP` selects the primary desktop store. An error from the
+/// other desktop store is read as "absent" while the primary store is configured;
+/// otherwise it is returned.
 ///
 /// ```no_run
 /// let config = proxy_watch::read()?;
-/// println!("effective: {:?}", config.effective);
+/// println!("effective: {:?}", config.effective());
 /// # Ok::<(), proxy_watch::Error>(())
 /// ```
 ///
@@ -449,9 +396,7 @@ pub fn read() -> Result<ProxyConfig, Error> {
     read_with_options(&WatchOptions::default())
 }
 
-/// [`read`], with the one option a read can honour:
-/// [`WatchOptions::watch_group_policy`]. The debounce and poll-interval fields describe a
-/// watcher this call never starts, so they are ignored.
+/// [`read`], honouring [`WatchOptions::watch_group_policy`]; the other options are ignored.
 ///
 /// # Errors
 ///
@@ -460,21 +405,12 @@ pub fn read_with_options(options: &WatchOptions) -> Result<ProxyConfig, Error> {
     read_logged(options, &sys::Env::capture())
 }
 
-/// The process environment, copied for a [`read_in`] or a
-/// [`ProxyWatcher::with_options_in`] on another thread.
+/// A snapshot of process environment variables for [`read_in`] and
+/// [`ProxyWatcher::with_options_in`].
 ///
-/// A Linux read takes the desktop, sandbox and `kioslaverc` variables from the environment,
-/// and [`read`] copies it on the thread it runs on. A host that writes its environment from
-/// one thread (Node's `process.env`, Python's `os.environ` under the GIL) captures on that
-/// thread and reads on a worker, and the worker then races no write the host makes: glibc's
-/// `getenv` against a concurrent `setenv` is a data race. Elsewhere the read takes nothing
-/// from the environment, and this holds nothing.
-///
-/// GLib, which the GSettings and portal routes load at run time, still reads variables of
-/// its own on the reading thread; this crate does not control those reads.
-///
-/// Hidden, and outside the semver promise: the language bindings use it. A Rust program
-/// writes its environment through `std::env`, whose lock [`read`] already takes.
+/// A host that writes its environment from one thread can capture it there and read on a
+/// worker thread, so the worker does not race a `setenv`. Holds nothing outside Linux.
+/// Hidden and outside semver: the language bindings use it.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct CapturedEnv(sys::Env);
@@ -485,9 +421,17 @@ impl CapturedEnv {
     pub fn capture() -> Self {
         Self(sys::Env::capture())
     }
+
+    /// The variables a host hands over, read in place of the process environment: a host
+    /// whose runtime keeps its own copy (Python's `os.environb`) reads that rather than the
+    /// C library's, which a write from another thread can change under the read. A name
+    /// given twice keeps its first value, as [`capture`](Self::capture) does.
+    #[must_use]
+    pub fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self(sys::Env::from_vars(vars))
+    }
 }
 
-// The whole environment, tokens included: nothing of it is printed.
 impl fmt::Debug for CapturedEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CapturedEnv").finish_non_exhaustive()
@@ -499,7 +443,7 @@ impl fmt::Debug for CapturedEnv {
 /// ```no_run
 /// let env = proxy_watch::CapturedEnv::capture();
 /// let config = std::thread::spawn(move || proxy_watch::read_in(&env)).join().unwrap()?;
-/// println!("effective: {:?}", config.effective);
+/// println!("effective: {:?}", config.effective());
 /// # Ok::<(), proxy_watch::Error>(())
 /// ```
 ///
@@ -524,53 +468,24 @@ fn read_logged(options: &WatchOptions, env: &sys::Env) -> Result<ProxyConfig, Er
     Ok(config)
 }
 
-/// OS proxy watcher: initial snapshot, then debounced changes (equality ignores
-/// `captured_at`).
-/// Own OS threads: one, and on Linux one more per live source, plus one for
-/// [`WatchOptions::poll_interval`] (elsewhere that interval shortens the single thread's
-/// own wait instead of adding one). Drop joins them.
-/// [`ProxyWatcher::health`] for route liveness. Windows, macOS, Linux, Android and iOS;
-/// elsewhere [`Error::Unsupported`]. Applies no `*_proxy` convention of its own: only KDE's
-/// `ProxyType = 4` builds a [`ProxyEnv`](crate::ProxyEnv), from the variables
-/// `kioslaverc` names.
+/// OS proxy watcher: an initial snapshot, then debounced changes, as a [`Stream`] of
+/// [`WatchEvent`]. Windows, macOS, Linux, Android and iOS; elsewhere
+/// [`Error::Unsupported`]. Owns its OS threads; `Drop` joins them.
 ///
-/// The stream is level-triggered: while a subscriber keeps polling, a finite number of
-/// polls always reaches a [`WatchEvent::Snapshot`] matching the current
-/// [`state`](Self::state), a [`WatchEvent::Error`], or `None`. An `Error` item does not
-/// end the stream; `None` comes only once the backend thread has stopped, and is preceded
-/// by a snapshot reporting [`WatchHealth::stopped`]. Undelivered snapshots fold into the
-/// newest one, so a subscriber that stops polling loses the history between snapshots,
-/// never [`current`](Self::current); failures with no snapshot between them fold into
-/// the newest, and undelivered failures are capped at 1024, oldest discarded first. The
-/// trim runs when a snapshot is published, so a failure arriving after a full one holds
-/// the queue at 1025 until the next snapshot trims it back.
+/// Level-triggered: a subscriber that keeps polling receives a snapshot equal to
+/// [`state`](Self::state), an error, or `None`. `None` comes only after a snapshot reporting
+/// [`WatchHealth::stopped`]. A failure replaces an undelivered failure at the end of the
+/// queue, and the undelivered queue is trimmed to 1024 items on each change by discarding
+/// the oldest failures.
 ///
-/// One subscriber, not a broadcast. Only the most recently registered waker is kept, and
-/// `poll_next` takes `&mut`, so the only way to poll a watcher from more than one task is
-/// to put it behind a lock; after which the task that polled first is parked with its
-/// waker overwritten, and stays parked until something else on this watcher wakes it. To
-/// fan a stream out, poll it in one place and forward.
+/// One subscriber: only the latest waker is kept. To serve several consumers, poll in one
+/// place and forward. The waker runs on the backend thread that `Drop` joins, so do not drop
+/// the last owner inside it.
 ///
-/// The waker is woken on the backend thread, which `Drop` joins, so the last owner of the
-/// watcher must not live inside the waker: dropping it there makes that thread wait for
-/// itself.
+/// [`Send`] but not [`Sync`] on every platform: move it into the task that polls it, and
+/// republish [`current`](Self::current) to other threads (`watch_channel` under `tokio`).
 ///
-/// [`Send`] but not [`Sync`], on every platform. So [`current`](Self::current),
-/// [`health`](Self::health), [`state`](Self::state) and [`poll_now`](Self::poll_now) take
-/// `&self` and do no OS I/O, yet still belong to the thread that owns the watcher, and
-/// `Arc<ProxyWatcher>` is not `Send`. Move the watcher into the task that polls it and
-/// forward from there what other threads need. Under the `tokio` feature `watch_channel`
-/// is that forwarding already written; without it, one owner republishes
-/// [`current`](Self::current) into a `Mutex` or a channel after every item. Neither
-/// recovers [`poll_now`](Self::poll_now), which stays with the owner: send it a request
-/// rather than sharing the watcher.
-///
-/// On Linux the watcher copies the process environment once, on the constructing thread,
-/// and every later re-read takes the desktop, sandbox and `kioslaverc` variables from that
-/// copy. A variable changed after construction is therefore not seen (set what you need
-/// before constructing one), and the watcher's own threads never race a concurrent
-/// [`std::env::set_var`]. GLib, which the GSettings and portal routes load at run time,
-/// reads variables of its own on those threads; this crate does not control those reads.
+/// On Linux the environment is copied once at construction; set variables before that.
 ///
 /// ```no_run
 /// use std::future::poll_fn;
@@ -580,12 +495,12 @@ fn read_logged(options: &WatchOptions, env: &sys::Env) -> Result<ProxyConfig, Er
 /// use proxy_watch::{ProxyWatcher, WatchEvent};
 ///
 /// let mut watcher = ProxyWatcher::new()?;
-/// println!("current: {:?}", watcher.current().effective);
+/// println!("current: {:?}", watcher.current().effective());
 ///
 /// let next = futures_executor::block_on(poll_fn(|cx| Pin::new(&mut watcher).poll_next(cx)));
 /// match next {
 ///     Some(WatchEvent::Snapshot { state, .. }) => {
-///         println!("now: {:?} (live: {})", state.config.effective, state.health.is_fully_live());
+///         println!("now: {:?} (live: {})", state.config.effective(), state.health.is_fully_live());
 ///     }
 ///     Some(WatchEvent::Error { error, .. }) => eprintln!("re-read failed: {error}"),
 ///     _ => {}
@@ -593,8 +508,6 @@ fn read_logged(options: &WatchOptions, env: &sys::Env) -> Result<ProxyConfig, Er
 /// # Ok::<(), proxy_watch::Error>(())
 /// ```
 pub struct ProxyWatcher {
-    // Declared first so that it is *dropped* first: the platform thread is stopped
-    // and joined before anything else this type owns goes away.
     watch: sys::Watch,
     shared: Arc<Shared>,
 }
@@ -603,7 +516,7 @@ impl fmt::Debug for ProxyWatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state();
         f.debug_struct("ProxyWatcher")
-            .field("current", &state.config.effective)
+            .field("current", &state.config.effective())
             .field("health", &state.health)
             .finish_non_exhaustive()
     }
@@ -621,16 +534,10 @@ impl ProxyWatcher {
         Self::with_options(WatchOptions::default())
     }
 
-    /// Start watching with explicit options.
+    /// Starts watching with explicit [`WatchOptions`].
     ///
-    /// Blocks the way [`read`] does, and can block for twice as long: the notification
-    /// route is armed before the configuration is read, so a change landing between the
-    /// two is already queued rather than lost. The GSettings subscription on Linux and the
-    /// whole of macOS come up after that read instead, and close the same window with one
-    /// forced re-read once live: Linux queues it from `spawn`, macOS publishes on entering
-    /// its run loop. On macOS that subscription and the read each run the same five-second
-    /// retry budget, so a `configd` that is still coming up can hold this call for ten
-    /// seconds.
+    /// Blocks like [`read`], for up to twice as long: the route is armed before the read so
+    /// no change between them is lost.
     ///
     /// # Errors
     ///
@@ -639,8 +546,8 @@ impl ProxyWatcher {
         Self::start(options, &sys::Env::capture())
     }
 
-    /// [`ProxyWatcher::with_options`], with the environment taken from `env` instead of
-    /// copied on this thread; every re-read uses the same copy.
+    /// [`ProxyWatcher::with_options`] with the environment taken from `env`; every re-read
+    /// uses that copy.
     ///
     /// # Errors
     ///
@@ -651,7 +558,6 @@ impl ProxyWatcher {
     }
 
     fn start(options: WatchOptions, env: &sys::Env) -> Result<Self, Error> {
-        // By return, the re-read mechanism is in place (delivery may lag a moment).
         crate::trace::debug!(
             debounce = ?options.debounce,
             group_policy = options.watch_group_policy,
@@ -663,10 +569,7 @@ impl ProxyWatcher {
         crate::trace::initial(&initial);
         let shared = Arc::new(Shared::new(initial));
         watch.spawn(&options, Arc::clone(&shared))?;
-        // Routes are established by the time `spawn` returns `Ok` (`src/sys/mod.rs`).
         let backend_health = watch.health();
-        // Written before this constructor hands out the `ProxyWatcher` that every reader
-        // of the health has to go through, so no caller can observe it unset.
         shared.set_construction_health(WatchHealth {
             degraded: backend_health.degraded,
             has_live_notifications: backend_health.has_live_notifications,
@@ -676,17 +579,14 @@ impl ProxyWatcher {
         Ok(Self { watch, shared })
     }
 
-    /// The most recent snapshot (no OS I/O; may briefly wait for the internal mutex).
-    /// Equals the constructor read right after start.
+    /// Does no OS I/O.
     #[must_use]
     pub fn current(&self) -> ProxyConfig {
         self.shared.current()
     }
 
-    /// [`current`](Self::current) without copying the configuration: the snapshot itself,
-    /// shared. The mutex is held only to clone the [`Arc`], so this suits a caller that asks
-    /// on every connection. A later change replaces the snapshot the watcher holds and
-    /// leaves the one returned here as it was.
+    /// [`current`](Self::current) without copying: the snapshot itself, shared. A later
+    /// change leaves the returned one as it was.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), proxy_watch::Error> {
@@ -701,37 +601,22 @@ impl ProxyWatcher {
         self.shared.current_shared()
     }
 
-    /// Construction-time routes plus any runtime degradation (see [`WatchHealth`]).
-    /// Does no OS I/O; it may briefly wait for the same internal mutex
-    /// [`ProxyWatcher::current`] uses.
+    /// Does no OS I/O.
     #[must_use]
     pub fn health(&self) -> WatchHealth {
         self.shared.health()
     }
 
-    /// Configuration and health copied from one shared-state observation.
-    ///
-    /// This does no OS I/O, though it may briefly wait for the internal mutex. Prefer it
-    /// over separate [`current`](Self::current) and [`health`](Self::health) calls when a
-    /// route may degrade or the backend thread may stop concurrently.
+    /// Configuration and health from one observation; prefer it over separate
+    /// [`current`](Self::current) and [`health`](Self::health) calls.
     #[must_use]
     pub fn state(&self) -> WatchState {
         self.shared.state()
     }
 
-    /// Request an immediate re-read (same debounce/equality path as a native notify).
-    ///
-    /// Call it when the caller knows something this crate cannot see: a connection attempt
-    /// failed in a way that might be proxy-related, or the caller's own network-change
-    /// watch fired. This crate does not watch the network itself; this call is the hook for
-    /// that signal.
-    ///
-    /// Returns immediately, and may deliver nothing. A re-read shares a notification's
-    /// equality skip: one that finds the configuration and the health unchanged publishes
-    /// no [`WatchEvent`], and asking again does not force one. The [`Stream`] reports
-    /// change, not completion, and [`current`](Self::current) and [`state`](Self::state)
-    /// answer the same before and after such a re-read, so neither shows that this request
-    /// landed. [`WatchEvent::Error`] says the same for the recovery case.
+    /// Request a re-read, for a signal this crate cannot see (a failed connection, a network
+    /// change). Returns at once. The re-read waits out [`WatchOptions::debounce`] as an OS
+    /// notification does; one that finds nothing changed publishes no [`WatchEvent`].
     pub fn poll_now(&self) {
         self.watch.poll_now();
     }
@@ -745,19 +630,12 @@ impl Stream for ProxyWatcher {
     }
 }
 
-// The queue shared between the platform watcher thread and the [`Stream`].
 #[derive(Debug)]
 pub(crate) struct Shared {
     state: Mutex<State>,
-    // Construction-time half of [`WatchHealth`]; the runtime half lives in `state`.
-    // It sits here, rather than on [`ProxyWatcher`], so that the health can be assembled
-    // wherever the shared state is held: including from inside the queue's own lock.
     construction: OnceLock<WatchHealth>,
 }
 
-// One undelivered item. A snapshot carries no payload: [`Shared::poll_next`] stamps the
-// state at delivery from `current` and the merged health, so an entry only records *that*
-// something is owed, not what it said when it was queued.
 #[derive(Debug)]
 enum Queued {
     Snapshot,
@@ -766,51 +644,37 @@ enum Queued {
 
 #[derive(Debug)]
 struct State {
-    // Shared, so `current_shared` hands it out without copying the configuration.
     current: Arc<ProxyConfig>,
-    // At most two `Queued::Snapshot`s, the front one and one behind a failure queued after
-    // it (folded by [`Shared::emit`]); failures keep their
-    // order and count, coalescing only at the tail via [`Shared::fail`], and are trimmed
-    // to [`MAX_QUEUED_CHANGES`] on each snapshot.
     queue: VecDeque<Queued>,
-    // Discards in the current overflow episode; reset when the consumer drains.
     dropped: u64,
     waker: Option<Waker>,
     closed: bool,
-    // A health transition not yet reported to the consumer. Nothing enqueues on a degrade,
-    // so without this a lost route would wait for a configuration change that may never
-    // come; [`Shared::poll_next`] synthesises a snapshot for it instead.
     dirty: bool,
-    // Routes that degraded after construction ([`Shared::degrade`]).
-    runtime_degraded: Vec<ProxyConfigSource>,
-    // Set once every native route a backend started with has degraded; never clears.
+    runtime_degraded: Vec<ProxyStore>,
     runtime_no_live_notifications: bool,
 }
 
 impl State {
-    // Enforce [`MAX_QUEUED_CHANGES`] by discarding from the front.
     fn trim_to_capacity(&mut self) -> Option<u64> {
         if self.queue.len() <= MAX_QUEUED_CHANGES {
             return None;
         }
         while self.queue.len() > MAX_QUEUED_CHANGES {
-            self.queue.pop_front();
+            let at = usize::from(matches!(self.queue.front(), Some(Queued::Snapshot)));
+            self.queue.remove(at);
             self.dropped += 1;
         }
         Some(self.dropped)
     }
 }
 
-// Announce what [`State::trim_to_capacity`] discarded, outside the mutex.
 #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
 fn report_discarded(discarded: Option<u64>) {
     match discarded {
         None => {}
         Some(1) => crate::trace::warning!(
             capacity = MAX_QUEUED_CHANGES,
-            "the change queue is full, so the oldest undelivered failure was discarded; \
-             the subscriber is not draining the stream. `ProxyWatcher::current` stays \
-             accurate; what is being lost is the record of individual read failures"
+            "change queue is full; discarding the oldest undelivered error"
         ),
         Some(total) => crate::trace::debug!(
             discarded = total,
@@ -823,9 +687,6 @@ fn report_discarded(discarded: Option<u64>) {
 impl Shared {
     pub(crate) fn new(initial: ProxyConfig) -> Self {
         let mut queue = VecDeque::new();
-        // The current value is delivered once, at subscription time: stamped with the
-        // construction-time health, so a watcher that started degraded says so in its
-        // very first event.
         queue.push_back(Queued::Snapshot);
         Self {
             state: Mutex::new(State {
@@ -842,15 +703,11 @@ impl Shared {
         }
     }
 
-    // Record what the backend established, once `spawn` has returned `Ok`.
     pub(crate) fn set_construction_health(&self, health: WatchHealth) {
         let already_set = self.construction.set(health).is_err();
         debug_assert!(!already_set, "the constructor writes this exactly once");
     }
 
-    // The construction-time half, or (only before the constructor has returned, which is
-    // the one window in which it is unset) a health that claims nothing: no route has been
-    // established yet, so an unset health cannot falsely report a live route.
     fn construction(&self) -> &WatchHealth {
         static NOT_ESTABLISHED: WatchHealth = WatchHealth {
             degraded: Vec::new(),
@@ -861,16 +718,12 @@ impl Shared {
         self.construction.get().unwrap_or(&NOT_ESTABLISHED)
     }
 
-    // Record that `source`'s notification route stopped delivering after construction.
     #[cfg_attr(
         not(any(windows, all(target_os = "linux", feature = "linux-kde"))),
         allow(dead_code)
     )]
-    pub(crate) fn degrade(&self, source: ProxyConfigSource) {
+    pub(crate) fn degrade(&self, source: ProxyStore) {
         let mut state = self.lock();
-        // Already in the health construction reported, so the merged health cannot move and
-        // there is nothing to republish. Only once that health is established: `spawn` starts
-        // the thread that calls this before the constructor records it.
         if state.runtime_degraded.contains(&source)
             || self
                 .construction
@@ -880,8 +733,6 @@ impl Shared {
             return;
         }
         state.runtime_degraded.push(source);
-        // A degrade queues nothing, and the re-read that follows it may well be equal and
-        // skipped. Waking on the transition is what keeps the loss from being silent.
         state.dirty = true;
         let waker = state.waker.take();
         drop(state);
@@ -890,11 +741,8 @@ impl Shared {
         }
     }
 
-    // Record that no native notification route is live any more.
     pub(crate) fn mark_no_live_notifications(&self) {
         let mut state = self.lock();
-        // As in `degrade`: nothing to republish when construction already reported no live
-        // route, and only once it has reported anything.
         if state.runtime_no_live_notifications
             || self
                 .construction
@@ -912,19 +760,11 @@ impl Shared {
         }
     }
 
-    // Runtime additions folded into construction-time [`WatchHealth`].
-    //
-    // `closed` reaches a live [`ProxyWatcher`] only from [`ThreadGuard::drop`], i.e. the
-    // thread stopped on its own; the ordinary `Drop` path closes a watcher no caller can
-    // still query.
     pub(crate) fn health(&self) -> WatchHealth {
         let state = self.lock();
         self.merged_health(&state)
     }
 
-    // Current config and health from one lock acquisition. This is the atomic
-    // observation boundary exposed by [`ProxyWatcher::state`] and stamped on every
-    // [`WatchEvent`].
     pub(crate) fn state(&self) -> WatchState {
         let state = self.lock();
         self.stamp(&state)
@@ -954,20 +794,6 @@ impl Shared {
         Arc::clone(&self.lock().current)
     }
 
-    // Publish `config` unless it is equal to the previous one (the equality skip).
-    //
-    // Of the publishing methods, only this one has a platform backend as its sole caller,
-    // so on a target that has none it is legitimately dead. `fail` and `close` are not, and
-    // neither is [`Error::io`]: [`ThreadGuard`]'s `Drop` calls them, which is what the
-    // guard is for, and a `Drop` impl is live on every target. This attribute is also the
-    // lint root for `trim_to_capacity` and `report_discarded`. `#[expect]` reports when
-    // this target no longer needs the suppression.
-    //
-    // `not(test)` because the platform backend is only the *non-test* sole caller: the
-    // tests below drive `emit` directly, and they are compiled on every target. Without
-    // it, `cargo clippy --target <unsupported> --all-targets` builds the lib test, finds
-    // `emit` live, and reports the expectation itself as unfulfilled, which `-D warnings`
-    // turns into a hard error on a target this crate does not even claim to support.
     #[cfg_attr(
         all(
             not(any(
@@ -984,7 +810,6 @@ impl Shared {
     pub(crate) fn emit(&self, config: ProxyConfig) {
         let mut state = self.lock();
         if *state.current == config {
-            // Log after unlock: subscriber code must not run under this mutex.
             drop(state);
             crate::trace::debug!(
                 config = %crate::trace::ConfigSummary(&config),
@@ -992,25 +817,8 @@ impl Shared {
             );
             return;
         }
-        // Rendering the transition asks the subscriber whether `INFO` is enabled, and a
-        // level filter is consumer code like the event hook above, so it waits for the
-        // unlock too, and the previous value is kept here to make that possible; holding
-        // both behind `Arc` keeps them without copying either.
         let config = Arc::new(config);
         let previous = std::mem::replace(&mut state.current, Arc::clone(&config));
-        // Fold: at most one undelivered snapshot past the front, and it is always the newest
-        // one. The entry carries no payload, so the one already queued renders whatever
-        // `current` says when it is taken, and `current` was just replaced above. Moving it
-        // to the back is what keeps failures queued before it ahead of it.
-        //
-        // The front entry is the exception: it is the next thing the consumer takes, and on a
-        // subscription that has not polled yet it is the subscription-time snapshot every
-        // consumer's first item is documented to be (`README.md`, `examples/watch.rs`, the
-        // type doc above). Moving it puts a failure that arrived after subscription in front
-        // of it, so the first thing the stream ever says is an error on a configuration it
-        // has not once reported. It stays, and a failure queued behind it gets a second
-        // snapshot after it: `WatchEvent::Error` promises one follows when the
-        // configuration moved, and the front one precedes the failure.
         let last = state
             .queue
             .iter()
@@ -1027,8 +835,6 @@ impl Shared {
                 false
             }
         };
-        // The snapshot about to be delivered carries the health as it will stand then,
-        // so it answers whatever transition `dirty` was holding.
         state.dirty = false;
         let discarded = state.trim_to_capacity();
         let waker = state.waker.take();
@@ -1047,13 +853,11 @@ impl Shared {
     }
 
     pub(crate) fn fail(&self, error: Error) {
-        // Log before lock: `error` moves into the queue; subscriber must not run under mutex.
         crate::trace::warning!(
             error = %crate::trace::SafeError(&error),
-            "reading the proxy configuration failed; the subscription stays open"
+            "reading the proxy configuration failed; the subscriber receives the newest undelivered error"
         );
         let mut state = self.lock();
-        // Non-empty queue ⇒ no waker (`poll_next` only stores one while empty).
         if !state.queue.is_empty() {
             debug_assert!(
                 state.waker.is_none(),
@@ -1072,17 +876,12 @@ impl Shared {
         }
     }
 
-    // Idempotent: only the first call ends the stream, and only it owes a snapshot.
     pub(crate) fn close(&self) {
         let mut state = self.lock();
         if state.closed {
             return;
         }
         state.closed = true;
-        // `stopped` is a health transition like any other, so the consumer is owed one
-        // last snapshot saying so before the stream ends. That holds for a panic, a fatal
-        // return and an ordinary finish alike, without any of them being contracted
-        // separately.
         state.dirty = true;
         let waker = state.waker.take();
         drop(state);
@@ -1093,31 +892,21 @@ impl Shared {
     }
 
     fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<WatchEvent>> {
-        // Cloned before the lock is taken, for the same reason `emit` logs after releasing
-        // it: executor code must not run under this mutex. It cannot wait until the park is
-        // decided, because unlocking to take the clone would open a gap in which an `emit`
-        // could queue an event and find no waker to wake. The ready paths below pay for one
-        // unused clone, and drop it after `state`; locals unwind in reverse declaration
-        // order, and `state` is declared second.
         let waker = cx.waker().clone();
         let mut state = self.lock();
         if let Some(item) = state.queue.pop_front() {
             if state.queue.is_empty() {
-                // The consumer has caught up: the next overflow is a new episode and
-                // gets its own `WARN` (see `State::dropped`).
                 state.dropped = 0;
             }
             let event = match item {
                 Queued::Snapshot => {
-                    // Stamped now, not when it was queued, so it reports whatever the
-                    // health has become since, which is what `dirty` was for.
-                    state.dirty = false;
+                    if !state.closed || state.queue.is_empty() {
+                        state.dirty = false;
+                    }
                     WatchEvent::Snapshot {
                         state: self.stamp(&state),
                     }
                 }
-                // A failed read says nothing about the routes, so it leaves `dirty`
-                // standing and the health transition still gets its own snapshot.
                 Queued::Error(error) => WatchEvent::Error {
                     error,
                     state: self.stamp(&state),
@@ -1125,8 +914,6 @@ impl Shared {
             };
             return Poll::Ready(Some(event));
         }
-        // Before the `closed` check: closing is itself the last health transition, and
-        // an unreported one must not be swallowed by the end of the stream.
         if state.dirty {
             state.dirty = false;
             return Poll::Ready(Some(WatchEvent::Snapshot {
@@ -1138,28 +925,19 @@ impl Shared {
         }
         let previous = state.waker.replace(waker);
         drop(state);
-        // Not dropped by `replace` under the lock: `Waker::from(Arc<W>)` makes this `W`'s own
-        // `Drop`, so it is ordinary consumer code, and one that reads back from the watcher
-        // would block on a lock this very thread holds.
         drop(previous);
         Poll::Pending
     }
 
-    // Recover from a poisoned mutex instead of propagating the panic.
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-// Ensures [`Shared::close`] runs even if the backend thread panics.
 pub(crate) struct ThreadGuard {
     shared: Arc<Shared>,
 }
 
-// `new` is what a target with no backend never calls; the struct is not, because `allow`
-// makes the item it is written on a lint root and this one names `Self`. That is also why
-// the attribute has to sit here rather than on the struct; it does not reach out of the
-// item it is written on, and the struct is a separate item.
 #[cfg_attr(
     not(any(windows, target_os = "macos", target_os = "linux")),
     allow(dead_code)
@@ -1174,8 +952,6 @@ impl Drop for ThreadGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             crate::trace::error!("the proxy-watch backend thread panicked; closing the stream");
-            // Before the failure, not after: `fail` wakes the consumer, and a consumer that
-            // reads the health on being woken must not still be told a route is live.
             self.shared.mark_no_live_notifications();
             self.shared.fail(Error::io(
                 "running the proxy-watch backend thread",
@@ -1192,16 +968,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
 
-    // `Send` so a spawned task can hold the watcher; `Sync` is *not*
-    // required: a single consumer owns the stream.
     const _: fn() = || {
         fn assert_send<T: Send>() {}
         assert_send::<ProxyWatcher>();
         assert_send::<WatchOptions>();
     };
 
-    // Not `Sync`, on every target: the inference below is ambiguous, and fails to compile,
-    // exactly when `ProxyWatcher: Sync`.
     const _: fn() = || {
         trait AmbiguousIfSync<A> {
             fn item() {}
@@ -1211,13 +983,6 @@ mod tests {
         let _ = <ProxyWatcher as AmbiguousIfSync<_>>::item;
     };
 
-    // Type-checked only, never run: `poll_now` takes `&self` and returns nothing, so
-    // nothing here can tell a working one apart from a no-op. That needs a change the
-    // native notification does not already deliver by itself, and only one test arranges
-    // one:
-    // `tests/linux_watch.rs`'s `poll_now_re_reads_a_change_no_watch_can_see`, which writes
-    // through a symlink pointing out of the watched directory. Windows and macOS have no
-    // equivalent.
     const _: fn(&ProxyWatcher) = |watcher| watcher.poll_now();
     const _: fn(&ProxyWatcher) -> WatchState = ProxyWatcher::state;
 
@@ -1226,28 +991,18 @@ mod tests {
         let initial = ProxyConfig::direct();
         let shared = Shared::new(initial.clone());
 
-        // Exactly one queued item at subscription time.
         assert_eq!(shared.lock().queue.len(), 1);
 
-        // An identical snapshot does not even reach the queue; a different one replaces
-        // the entry that is already there rather than adding to it.
         shared.emit(ProxyConfig::direct());
         assert_eq!(shared.lock().queue.len(), 1);
         assert!(!shared.lock().dirty, "an equal read changes nothing");
-        shared.emit(ProxyConfig::from_source(
-            crate::config::ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::WpadAutoDetect,
-        ));
+        shared.emit(ProxyConfig::from_records(vec![
+            crate::SourceRecord::auto_detect(crate::config::ProxyConfigSource::Registry),
+        ]));
         assert_eq!(shared.lock().queue.len(), 1);
-        assert_eq!(
-            shared.current().effective,
-            crate::mode::ProxyMode::WpadAutoDetect
-        );
+        assert_eq!(shared.current().effective(), crate::Effective::AutoDetect);
     }
 
-    // A snapshot handed out stays the one it was; the watcher moves on to a new one. An
-    // equal read keeps the very same allocation, so a caller comparing by pointer sees no
-    // change where there was none.
     #[test]
     fn a_shared_snapshot_is_not_rewritten_by_a_later_change() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1256,53 +1011,41 @@ mod tests {
         shared.emit(ProxyConfig::direct());
         assert!(Arc::ptr_eq(&before, &shared.current_shared()));
 
-        shared.emit(ProxyConfig::from_source(
-            crate::config::ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::WpadAutoDetect,
-        ));
-        assert_eq!(before.effective, crate::mode::ProxyMode::Direct);
+        shared.emit(ProxyConfig::from_records(vec![
+            crate::SourceRecord::auto_detect(crate::config::ProxyConfigSource::Registry),
+        ]));
+        assert_eq!(before.effective(), crate::Effective::Direct);
         assert_eq!(
-            shared.current_shared().effective,
-            crate::mode::ProxyMode::WpadAutoDetect
+            shared.current_shared().effective(),
+            crate::Effective::AutoDetect
         );
         assert_eq!(*shared.current_shared(), shared.current());
     }
 
-    // Why [`ProxyConfig::fallbacks`] is compared by `PartialEq` rather than left beside
-    // `captured_at`. Two reads can agree on every mode and still not be the same answer,
-    // because one of them was assembled without a source it could not read. The skip above
-    // suppresses the notification and *keeps* `current`, so the second half of this test
-    // checks that a healed degradation stops being reported: with the field excluded, it
-    // would go on being reported for the rest of the watcher's life.
     #[test]
-    fn a_snapshot_that_differs_only_in_fallbacks_is_published_rather_than_skipped() {
-        let complete = ProxyConfig::from_source(
+    fn a_snapshot_that_differs_only_in_unreadable_is_published_rather_than_skipped() {
+        let complete = ProxyConfig::from_records(vec![crate::SourceRecord::direct(
             crate::config::ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::Direct,
-        );
+        )]);
         let degraded = complete
             .clone()
-            .with_fallbacks(vec![crate::config::ProxyConfigSource::GroupPolicy]);
+            .with_unreadable(vec![crate::config::ProxyConfigSource::GroupPolicy]);
         let shared = Shared::new(complete.clone());
 
         shared.emit(degraded);
         assert_eq!(
-            shared.current().fallbacks,
+            shared.current().unreadable,
             [crate::config::ProxyConfigSource::GroupPolicy],
             "a read that lost a source is not the snapshot that never had one"
         );
 
         shared.emit(complete);
         assert!(
-            shared.current().fallbacks.is_empty(),
+            shared.current().unreadable.is_empty(),
             "and the recovery is a change too"
         );
     }
 
-    // A read that fails between construction and the first poll, then a change: the
-    // subscription snapshot comes first, the error next, and a snapshot of the change last
-    // (the fold in `Shared::emit` says why). `tests/mac_watch.rs` holds the first item
-    // against a live backend.
     #[test]
     fn a_failure_before_the_first_poll_stays_behind_the_subscription_snapshot() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1310,19 +1053,14 @@ mod tests {
             "reading the proxy configuration",
             std::io::Error::other("a read that failed before the first poll"),
         ));
-        shared.emit(ProxyConfig::from_source(
-            ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::WpadAutoDetect,
-        ));
+        shared.emit(ProxyConfig::from_records(vec![
+            crate::SourceRecord::auto_detect(ProxyConfigSource::Registry),
+        ]));
 
-        // Read it the way a consumer does: the configuration first, the failure after.
         let mut cx = Context::from_waker(Waker::noop());
         match shared.poll_next(&mut cx) {
             Poll::Ready(Some(WatchEvent::Snapshot { state })) => {
-                assert_eq!(
-                    state.config.effective,
-                    crate::mode::ProxyMode::WpadAutoDetect
-                );
+                assert_eq!(state.config.effective(), crate::Effective::AutoDetect);
             }
             other => panic!("the first item must be the subscription snapshot, got {other:?}"),
         }
@@ -1337,9 +1075,6 @@ mod tests {
         assert!(shared.poll_next(&mut cx).is_pending());
     }
 
-    // The same order once the subscription snapshot is taken: a snapshot still queued in
-    // front of a failure stays there, and the change gets its own snapshot behind it. A
-    // second change folds into that one.
     #[test]
     fn a_change_after_a_queued_failure_gets_a_snapshot_behind_it() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1348,11 +1083,12 @@ mod tests {
             shared.poll_next(&mut cx),
             Poll::Ready(Some(WatchEvent::Snapshot { .. }))
         ));
-        let changed = |mode| ProxyConfig::from_source(ProxyConfigSource::Registry, mode);
-        shared.emit(changed(crate::mode::ProxyMode::WpadAutoDetect));
+        let changed = |record| ProxyConfig::from_records(vec![record]);
+        let source = ProxyConfigSource::Registry;
+        shared.emit(changed(crate::SourceRecord::auto_detect(source)));
         shared.fail(sandboxed_error("between"));
-        shared.emit(changed(crate::mode::ProxyMode::Direct));
-        shared.emit(changed(crate::mode::ProxyMode::WpadAutoDetect));
+        shared.emit(changed(crate::SourceRecord::direct(source)));
+        shared.emit(changed(crate::SourceRecord::auto_detect(source)));
 
         let kinds: Vec<&str> = std::iter::from_fn(|| match shared.poll_next(&mut cx) {
             Poll::Ready(Some(WatchEvent::Snapshot { .. })) => Some("snapshot"),
@@ -1363,8 +1099,6 @@ mod tests {
         assert_eq!(kinds, ["snapshot", "error", "snapshot"]);
     }
 
-    // The construction-time half a live backend would have written, so that the runtime
-    // half has something to override rather than agreeing with the unset default.
     fn live_construction_health() -> WatchHealth {
         WatchHealth {
             degraded: Vec::new(),
@@ -1378,27 +1112,20 @@ mod tests {
     fn one_shared_state_read_contains_config_and_runtime_health() {
         let shared = Shared::new(ProxyConfig::direct());
         shared.set_construction_health(live_construction_health());
-        shared.emit(ProxyConfig::from_source(
-            ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::WpadAutoDetect,
-        ));
-        shared.degrade(ProxyConfigSource::Registry);
+        shared.emit(ProxyConfig::from_records(vec![
+            crate::SourceRecord::auto_detect(ProxyConfigSource::Registry),
+        ]));
+        shared.degrade(ProxyStore::Registry);
         shared.mark_no_live_notifications();
         shared.close();
 
         let state = shared.state();
-        assert_eq!(
-            state.config.effective,
-            crate::mode::ProxyMode::WpadAutoDetect
-        );
-        assert_eq!(state.health.degraded, vec![ProxyConfigSource::Registry]);
+        assert_eq!(state.config.effective(), crate::Effective::AutoDetect);
+        assert_eq!(state.health.degraded, vec![ProxyStore::Registry]);
         assert!(!state.health.has_live_notifications);
         assert!(state.health.stopped);
     }
 
-    // Nothing can reach `Shared` through a `ProxyWatcher` before the constructor writes
-    // the construction-time health, so the unset answer is unobservable in practice. It
-    // still has to be the conservative one rather than a reassuring default.
     #[test]
     fn an_unwritten_construction_health_claims_no_route() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1410,24 +1137,15 @@ mod tests {
         assert!(!health.is_fully_live());
     }
 
-    // Alternating between these clears the equality skip on every `emit`.
     fn two_distinct_configs() -> (ProxyConfig, ProxyConfig) {
         (
             ProxyConfig::direct(),
-            ProxyConfig::from_source(
+            ProxyConfig::from_records(vec![crate::SourceRecord::auto_detect(
                 crate::config::ProxyConfigSource::Registry,
-                crate::mode::ProxyMode::WpadAutoDetect,
-            ),
+            )]),
         )
     }
 
-    // Alternate a change and a failure so the queue grows: on its own, a run of
-    // changes folds into one entry and a run of failures coalesces into one.
-    //
-    // Take the subscription snapshot first, and fail once with the queue empty. `emit`
-    // leaves a snapshot alone while it is the front entry; that entry is the next thing
-    // the consumer takes, so what grows the queue is a stall that begins with an
-    // undelivered failure in front, not one that begins before the first poll.
     fn fill_past_capacity(shared: &Shared, rounds: usize) {
         let (direct, wpad) = two_distinct_configs();
         let mut cx = Context::from_waker(Waker::noop());
@@ -1443,10 +1161,6 @@ mod tests {
         }
     }
 
-    // A stalled consumer must not turn an unbounded number of failures into unbounded
-    // memory: [`MAX_QUEUED_CHANGES`] is the ceiling. The `+ 1` is not slack; `emit` is
-    // where `trim_to_capacity` runs, so a `fail` that lands on a just-trimmed queue sits
-    // one past the ceiling until the next snapshot. `ProxyWatcher`'s stream doc says so.
     #[test]
     fn a_stalled_consumer_cannot_grow_the_queue_without_bound() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1461,16 +1175,77 @@ mod tests {
         assert!(state.dropped > 0, "the cap must have discarded something");
     }
 
-    // Snapshots do not queue up behind a stalled consumer at all: the newest replaces the
-    // one it has not taken yet, so what it eventually reads is the current answer and not
-    // a backlog of history.
+    #[test]
+    fn the_cap_discards_the_oldest_failures_and_keeps_the_newest() {
+        let shared = Shared::new(ProxyConfig::direct());
+        let (direct, wpad) = two_distinct_configs();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(shared.poll_next(&mut cx).is_ready());
+        let rounds = MAX_QUEUED_CHANGES * 2;
+        for index in 0..rounds {
+            shared.emit(if index % 2 == 0 {
+                wpad.clone()
+            } else {
+                direct.clone()
+            });
+            shared.fail(sandboxed_error(&index.to_string()));
+        }
+
+        let state = shared.lock();
+        assert!(state.dropped > 0, "the cap must have discarded something");
+        let kept: Vec<usize> = state
+            .queue
+            .iter()
+            .filter_map(|item| match item {
+                Queued::Error(Error::Sandboxed { reason, .. }) => reason.parse().ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept.last(), Some(&(rounds - 1)), "{kept:?}");
+        let first = kept[0];
+        assert!(first > 0, "the oldest failure survived: {kept:?}");
+        assert_eq!(kept, (first..rounds).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_cap_keeps_the_initial_snapshot_first() {
+        let (direct, wpad) = two_distinct_configs();
+        let shared = Shared::new(direct.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        for index in 0..MAX_QUEUED_CHANGES * 2 {
+            shared.fail(sandboxed_error("filler"));
+            shared.emit(if index % 2 == 0 {
+                wpad.clone()
+            } else {
+                direct.clone()
+            });
+        }
+        {
+            let state = shared.lock();
+            assert!(state.dropped > 0, "the cap must have discarded something");
+            let snapshots = state
+                .queue
+                .iter()
+                .filter(|item| matches!(item, Queued::Snapshot))
+                .count();
+            assert!(snapshots <= 2, "{snapshots} snapshots queued");
+        }
+        assert!(
+            matches!(
+                shared.poll_next(&mut cx),
+                Poll::Ready(Some(WatchEvent::Snapshot { .. }))
+            ),
+            "the first item must be the snapshot"
+        );
+    }
+
     #[test]
     fn undelivered_snapshots_fold_into_the_newest_one() {
         let (direct, wpad) = two_distinct_configs();
         let shared = Shared::new(direct.clone());
         let mut cx = Context::from_waker(Waker::noop());
 
-        for index in 0..64 {
+        for index in 0..=64 {
             shared.emit(if index % 2 == 0 {
                 wpad.clone()
             } else {
@@ -1478,20 +1253,16 @@ mod tests {
             });
         }
 
-        // One entry, not 65: the initial snapshot and every change folded together.
         assert_eq!(shared.lock().queue.len(), 1);
         match shared.poll_next(&mut cx) {
             Poll::Ready(Some(WatchEvent::Snapshot { state })) => {
-                assert_eq!(state.config, shared.current());
-                assert_eq!(state.config, direct);
+                assert_eq!(state.config, wpad);
             }
             other => panic!("expected the newest snapshot, got {other:?}"),
         }
         assert!(shared.poll_next(&mut cx).is_pending());
     }
 
-    // The counter behind the `WARN`-once rule tracks *episodes*: draining resets it, so
-    // a later overflow is announced again instead of being swallowed by the first one.
     #[test]
     fn draining_the_queue_resets_the_discard_counter() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1500,7 +1271,6 @@ mod tests {
         fill_past_capacity(&shared, MAX_QUEUED_CHANGES + 5);
         assert!(shared.lock().dropped > 0);
 
-        // The poll that empties the queue resets the discard count.
         while shared.poll_next(&mut cx).is_ready() {
             if shared.lock().queue.is_empty() {
                 break;
@@ -1510,7 +1280,6 @@ mod tests {
         assert_eq!(shared.lock().queue.len(), 0);
     }
 
-    // A lost route reaches the stream even when an equal re-read skips the configuration.
     #[test]
     fn a_degrade_reaches_the_stream_even_when_every_later_read_is_equal() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1523,29 +1292,21 @@ mod tests {
         ));
         assert!(shared.poll_next(&mut cx).is_pending());
 
-        shared.degrade(ProxyConfigSource::Registry);
-        // The re-read the backend does next finds nothing new, so it publishes nothing.
+        shared.degrade(ProxyStore::Registry);
         shared.emit(ProxyConfig::direct());
 
         match shared.poll_next(&mut cx) {
             Poll::Ready(Some(WatchEvent::Snapshot { state })) => {
-                assert_eq!(state.health.degraded, vec![ProxyConfigSource::Registry]);
+                assert_eq!(state.health.degraded, vec![ProxyStore::Registry]);
                 assert_eq!(state.config, ProxyConfig::direct());
             }
             other => panic!("the lost route must reach the stream, got {other:?}"),
         }
-        // Once told, the subscriber is not told again.
         assert!(shared.poll_next(&mut cx).is_pending());
-        // Nor when the same route degrades a second time. A backend retrying an arm it
-        // cannot get back calls this on every attempt, and `merge_runtime_health`'s dedupe
-        // only keeps the *health* from growing; the wake and the synthesised snapshot are
-        // this guard's, and without it one loss repeats for as long as the retries do.
-        shared.degrade(ProxyConfigSource::Registry);
+        shared.degrade(ProxyStore::Registry);
         assert!(shared.poll_next(&mut cx).is_pending());
     }
 
-    // A parked consumer has to be *woken* for the synthesised snapshot to be of any use:
-    // a level-triggered stream nobody polls again is still silent.
     #[test]
     fn losing_the_last_route_wakes_a_parked_consumer() {
         struct Signal(AtomicBool);
@@ -1579,9 +1340,6 @@ mod tests {
             }
             other => panic!("expected a snapshot reporting the loss, got {other:?}"),
         }
-        // The flag never clears, so a second call has nothing left to say. A backend that
-        // finds the route still gone on every retry calls this each time; waking again
-        // would report a loss the subscriber has already been told about.
         assert!(shared.poll_next(&mut cx).is_pending());
         signal.0.store(false, Ordering::SeqCst);
         shared.mark_no_live_notifications();
@@ -1589,10 +1347,6 @@ mod tests {
         assert!(shared.poll_next(&mut cx).is_pending());
     }
 
-    // The one waker slot, from the losing side. [`ProxyWatcher`]'s doc says a second poll
-    // overwrites the first task's waker and leaves it parked; that is the failure mode a
-    // caller who puts the watcher behind a lock and polls it from two tasks hits,
-    // so it is worth pinning rather than leaving as prose.
     #[test]
     fn a_second_poll_takes_the_waker_slot_from_the_first_consumer() {
         struct Signal(AtomicBool);
@@ -1612,7 +1366,6 @@ mod tests {
         let first_waker = Waker::from(Arc::clone(&first));
         let second_waker = Waker::from(Arc::clone(&second));
 
-        // The construction snapshot, then the first consumer parks.
         assert!(
             shared
                 .poll_next(&mut Context::from_waker(&first_waker))
@@ -1623,7 +1376,6 @@ mod tests {
                 .poll_next(&mut Context::from_waker(&first_waker))
                 .is_pending()
         );
-        // A second consumer polls the same watcher and takes the slot.
         assert!(
             shared
                 .poll_next(&mut Context::from_waker(&second_waker))
@@ -1641,9 +1393,6 @@ mod tests {
         );
     }
 
-    // Closing is the last health transition there is, so it owes a snapshot before the
-    // stream ends; otherwise `None` would be the only notice a subscriber ever got that
-    // the thread had stopped, and a subscriber reading health would never see `stopped`.
     #[test]
     fn closing_delivers_a_stopped_snapshot_exactly_once_before_the_end() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1652,7 +1401,6 @@ mod tests {
 
         assert!(shared.poll_next(&mut cx).is_ready());
         shared.close();
-        // Idempotent: a second close owes nothing further.
         shared.close();
 
         match shared.poll_next(&mut cx) {
@@ -1666,8 +1414,6 @@ mod tests {
         assert!(matches!(shared.poll_next(&mut cx), Poll::Ready(None)));
     }
 
-    // Queued failures come out before the terminal snapshot, and a failure on its own
-    // never answers a health transition: the `stopped` snapshot still follows it.
     #[test]
     fn a_failure_does_not_stand_in_for_the_terminal_snapshot() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1689,8 +1435,30 @@ mod tests {
         assert!(matches!(shared.poll_next(&mut cx), Poll::Ready(None)));
     }
 
-    // Whichever variant arrives, it answers the same question, which is what makes an
-    // event comparable with a `ProxyWatcher::state()` taken beside it.
+    #[test]
+    fn a_failure_behind_the_first_snapshot_is_followed_by_the_terminal_one() {
+        let shared = Shared::new(ProxyConfig::direct());
+        shared.set_construction_health(live_construction_health());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        shared.fail(sandboxed_error("dying"));
+        shared.close();
+
+        assert!(matches!(
+            shared.poll_next(&mut cx),
+            Poll::Ready(Some(WatchEvent::Snapshot { .. }))
+        ));
+        assert!(matches!(
+            shared.poll_next(&mut cx),
+            Poll::Ready(Some(WatchEvent::Error { .. }))
+        ));
+        match shared.poll_next(&mut cx) {
+            Poll::Ready(Some(WatchEvent::Snapshot { state })) => assert!(state.health.stopped),
+            other => panic!("expected the terminal snapshot after the failure, got {other:?}"),
+        }
+        assert!(matches!(shared.poll_next(&mut cx), Poll::Ready(None)));
+    }
+
     #[test]
     fn every_event_carries_the_state_it_was_delivered_with() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1707,13 +1475,10 @@ mod tests {
             panic!("the queued failure is always ready");
         };
         assert!(matches!(failure, WatchEvent::Error { .. }));
-        // A failed read is not a lost route: the health it carries still says so.
         assert_eq!(failure.state(), &shared.state());
         assert!(failure.state().health.has_live_notifications);
     }
 
-    // A distinguishable error so coalescing tests can tell which queued failure
-    // survived; [`Error::Unsupported`] carries no payload to tell two instances apart.
     fn sandboxed_error(reason: &str) -> Error {
         Error::Sandboxed {
             sandbox: "Flatpak".to_owned(),
@@ -1721,12 +1486,9 @@ mod tests {
         }
     }
 
-    // A persistent read failure must not queue one `Err` per tick forever: a run of
-    // [`Shared::fail`] calls collapses into the single tail entry, newest surviving.
     #[test]
     fn consecutive_fails_coalesce_into_the_newest_error() {
         let shared = Shared::new(ProxyConfig::direct());
-        // Drain the initial snapshot so only the failure sequence is counted.
         assert!(matches!(
             shared.lock().queue.pop_front(),
             Some(Queued::Snapshot)
@@ -1746,8 +1508,6 @@ mod tests {
         }
     }
 
-    // Coalescing only applies to a run of failures with nothing successful in between:
-    // a success in the middle must not swallow, or be swallowed by, either failure.
     #[test]
     fn fail_after_an_intervening_emit_is_not_coalesced() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -1757,10 +1517,9 @@ mod tests {
         ));
 
         shared.fail(sandboxed_error("before"));
-        shared.emit(ProxyConfig::from_source(
-            crate::config::ProxyConfigSource::Registry,
-            crate::mode::ProxyMode::WpadAutoDetect,
-        ));
+        shared.emit(ProxyConfig::from_records(vec![
+            crate::SourceRecord::auto_detect(crate::config::ProxyConfigSource::Registry),
+        ]));
         shared.fail(sandboxed_error("after"));
 
         let state = shared.lock();
@@ -1776,8 +1535,6 @@ mod tests {
         }
     }
 
-    // A consumer parked on a registered waker must still be woken by the *first* of a
-    // run of failures, and must then see exactly one `Err`: not zero, not two.
     #[test]
     fn a_parked_consumer_is_woken_once_and_sees_one_coalesced_error() {
         struct Signal(AtomicBool);
@@ -1800,7 +1557,6 @@ mod tests {
         let waker = Waker::from(Arc::clone(&signal));
         let mut cx = Context::from_waker(&waker);
 
-        // Queue empty, stream open: registers the waker and returns Pending.
         assert!(shared.poll_next(&mut cx).is_pending());
         assert!(!signal.0.load(Ordering::SeqCst));
 
@@ -1809,8 +1565,6 @@ mod tests {
             signal.0.load(Ordering::SeqCst),
             "the first failure must wake the parked consumer"
         );
-        // A second failure while the first is undrained coalesces in place rather than
-        // needing a second wake.
         shared.fail(sandboxed_error("second"));
 
         match shared.poll_next(&mut cx) {
@@ -1825,48 +1579,16 @@ mod tests {
         assert!(shared.lock().queue.is_empty());
     }
 
-    // The clamp tests below are written in terms of `MIN_POLL_INTERVAL` and `MAX_DEBOUNCE`
-    // rather than the numbers they hold, which is what lets them describe the shape of the
-    // clamp without repeating a literal in six places. It also means both bounds can move
-    // and those expectations move with them. The numbers are in the rendered documentation:
-    // `WatchOptions::poll_interval` says "anything under 200 ms is raised to it" and
-    // `WatchOptions::debounce` says "anything over 24 h is lowered to it"; and
-    // `xtask/tests/claim_counts.rs` counts nouns, not durations, so the test below is what
-    // turns red when a bound moves and the doc does not.
-    //
-    // `WatchOptions::new()`'s own defaults are here for the same reason and one more:
-    // `poll_interval` is not a tuning knob but a fork. Unset, a primary notification route
-    // that will not arm is fatal and `with_options` refuses to build a watcher; set, that
-    // same failure only reaches `WatchHealth::degraded` on a watcher that starts. A default
-    // of `Some` would turn every such refusal into a silent degradation, and `true` for
-    // `watch_group_policy` is what makes a machine-wide setting read at all.
-    #[test]
-    fn the_documented_defaults_and_bounds_are_the_stated_numbers() {
-        let options = WatchOptions::new();
-        assert_eq!(options.debounce, DEFAULT_DEBOUNCE);
-        assert!(options.watch_group_policy);
-        assert_eq!(options.poll_interval, None);
-
-        assert_eq!(DEFAULT_DEBOUNCE, Duration::from_millis(200));
-        assert_eq!(MIN_POLL_INTERVAL, Duration::from_millis(200));
-        assert_eq!(MAX_DEBOUNCE, Duration::from_secs(24 * 60 * 60));
-    }
-
-    // The floor: zero, below, exactly at, and above `MIN_POLL_INTERVAL`.
     #[test]
     fn effective_poll_interval_clamps_to_the_floor() {
         let cases = [
-            // zero
             (Duration::ZERO, MIN_POLL_INTERVAL),
-            // below the floor
             (Duration::from_millis(1), MIN_POLL_INTERVAL),
             (
                 MIN_POLL_INTERVAL - Duration::from_millis(1),
                 MIN_POLL_INTERVAL,
             ),
-            // exactly at the floor
             (MIN_POLL_INTERVAL, MIN_POLL_INTERVAL),
-            // above the floor
             (
                 MIN_POLL_INTERVAL + Duration::from_secs(1),
                 MIN_POLL_INTERVAL + Duration::from_secs(1),
@@ -1882,20 +1604,16 @@ mod tests {
         }
     }
 
-    // The ceiling: zero, the default, just below, exactly at, and above `MAX_DEBOUNCE`.
     #[test]
     fn effective_debounce_clamps_to_the_ceiling() {
         let cases = [
-            // below the ceiling
             (Duration::ZERO, Duration::ZERO),
             (DEFAULT_DEBOUNCE, DEFAULT_DEBOUNCE),
             (
                 MAX_DEBOUNCE - Duration::from_millis(1),
                 MAX_DEBOUNCE - Duration::from_millis(1),
             ),
-            // exactly at the ceiling
             (MAX_DEBOUNCE, MAX_DEBOUNCE),
-            // above the ceiling
             (MAX_DEBOUNCE + Duration::from_millis(1), MAX_DEBOUNCE),
             (Duration::MAX, MAX_DEBOUNCE),
         ];
@@ -1908,7 +1626,6 @@ mod tests {
         }
     }
 
-    // See [`MAX_DEBOUNCE`]: an overflowing deadline would stop the watcher thread.
     #[test]
     fn a_clamped_debounce_keeps_the_deadline_representable() {
         for requested in [Duration::MAX, MAX_DEBOUNCE + Duration::from_secs(1)] {
@@ -1925,20 +1642,16 @@ mod tests {
     #[test]
     fn watch_health_live_and_frozen_flags() {
         let cases = [
-            // Healthy: live native route, nothing degraded.
             (Vec::new(), true, None, false, true, false),
-            // Degraded secondary source: not fully live, not frozen.
             (
-                vec![ProxyConfigSource::GroupPolicy],
+                vec![ProxyStore::GroupPolicy],
                 true,
                 None,
                 false,
                 false,
                 false,
             ),
-            // No native route and no poll: frozen snapshot only.
             (Vec::new(), false, None, false, false, true),
-            // Poll interval rescues a watcher with no native notifications.
             (
                 Vec::new(),
                 false,
@@ -1947,7 +1660,6 @@ mod tests {
                 false,
                 false,
             ),
-            // ...but only while there is a thread left to do the polling.
             (
                 Vec::new(),
                 false,
@@ -1956,10 +1668,6 @@ mod tests {
                 false,
                 true,
             ),
-            // A stopped thread is not fully live either, however healthy the routes were
-            // while it ran. The Windows backend reaches this state: a fatal `run`
-            // error closes the stream without ever marking the routes lost, so
-            // `has_live_notifications` is still the `true` it was armed with.
             (Vec::new(), true, None, true, false, true),
         ];
         for (degraded, has_live, poll_interval, stopped, fully_live, frozen) in cases {
@@ -1974,10 +1682,6 @@ mod tests {
         }
     }
 
-    // Runs `body` on a new thread with the panic hook silenced, so an expected panic prints
-    // no backtrace, and returns the join. The hook is process-wide and tests run in
-    // parallel, so the swap is serialised: tests restoring each other's silent hook
-    // would leave every later panic in the run unprinted.
     fn join_silently(body: impl FnOnce() + Send + 'static) -> std::thread::Result<()> {
         static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _serial = HOOK
@@ -2005,28 +1709,14 @@ mod tests {
         assert!(result.is_err());
 
         let state = shared.lock();
-        // The initial snapshot, then exactly one failure pushed by the panicking guard.
         assert_eq!(state.queue.len(), 2);
         assert!(matches!(state.queue[0], Queued::Snapshot));
         assert!(matches!(state.queue[1], Queued::Error(_)));
         assert!(state.closed);
-        // `degraded` stays empty because a dead thread has no single route to blame.
         assert!(state.runtime_no_live_notifications);
         assert!(state.runtime_degraded.is_empty());
     }
 
-    // The sibling above panics with no lock held, so the mutex it leaves behind is clean.
-    // This one panics *inside* the critical section, which poisons it, and `ThreadGuard`'s
-    // `Drop` then takes that same lock again in `mark_no_live_notifications`, in `fail` and
-    // in `close`, all while `std::thread::panicking()` is still true.
-    // `Shared::lock` recovers from the poison instead of propagating it; a
-    // `lock().unwrap()` there would panic during unwinding, and a panic while panicking
-    // aborts the process rather than closing the stream, so the loss is the whole program,
-    // not one wrong answer.
-    //
-    // Nothing else in the tree stands here. `Shared::lock` is private, so an integration
-    // test cannot hold the guard, and no other test panics with it held; the recovery
-    // answers to this test alone.
     #[test]
     fn a_thread_that_panicked_holding_the_lock_still_gets_its_failure_delivered() {
         let shared = Arc::new(Shared::new(ProxyConfig::direct()));
@@ -2035,15 +1725,12 @@ mod tests {
             let shared = Arc::clone(&shared);
             join_silently(move || {
                 let _guard = ThreadGuard::new(Arc::clone(&shared));
-                // Declared after the guard, so it unwinds first and the guard's `Drop` finds
-                // the mutex already poisoned.
                 let _held = shared.lock();
                 panic!("simulated backend panic inside the critical section");
             })
         };
 
         assert!(result.is_err());
-        // Not vacuous: a fixture that failed to poison would hold nothing below.
         assert!(shared.state.is_poisoned());
 
         let state = shared.lock();
@@ -2054,15 +1741,6 @@ mod tests {
         assert!(state.runtime_no_live_notifications);
     }
 
-    // `emit` drops the guard before it logs, with `// Log after unlock: subscriber code
-    // must not run under this mutex.` written on the line. A `tracing` subscriber is
-    // arbitrary consumer code, and `std::sync::Mutex` is not reentrant, so a subscriber
-    // that reaches back for `ProxyWatcher::state` from inside its own event handler would
-    // block on a lock its own thread is holding: a hang rather than a wrong answer, which
-    // no assertion about the emitted value can see.
-    //
-    // The witness has to be `try_lock` rather than a real re-entry, or the test would hang
-    // instead of failing.
     #[cfg(feature = "tracing")]
     #[test]
     fn no_subscriber_ever_runs_while_the_state_mutex_is_held() {
@@ -2080,14 +1758,9 @@ mod tests {
             }
         }
 
-        // Written out rather than borrowed from `tracing-subscriber` so that both hooks are
-        // reachable: a `MakeWriter` sees only what an event *wrote*, and the level filter is
-        // the other place consumer code runs.
         struct Wired(Arc<Probe>);
 
         impl tracing::Subscriber for Wired {
-            // Without this the default returns `always`/`never` and the answer is cached at
-            // the callsite, so `enabled` is asked once and never again.
             fn register_callsite(&self, _: &tracing::Metadata<'_>) -> Interest {
                 Interest::sometimes()
             }
@@ -2120,20 +1793,14 @@ mod tests {
             held: Mutex::new(Vec::new()),
         });
         tracing::subscriber::with_default(Wired(Arc::clone(&probe)), || {
-            // Every branch `Shared` logs from: the equality skip, a real change, and the
-            // close. Each is reached from inside a method that took the lock on its first
-            // line.
             shared.emit(ProxyConfig::direct());
-            shared.emit(ProxyConfig::from_source(
-                crate::config::ProxyConfigSource::Registry,
-                crate::mode::ProxyMode::WpadAutoDetect,
-            ));
+            shared.emit(ProxyConfig::from_records(vec![
+                crate::SourceRecord::auto_detect(crate::config::ProxyConfigSource::Registry),
+            ]));
             shared.close();
         });
 
         let observed = probe.held.lock().unwrap();
-        // Not vacuous, and not half-vacuous: both hooks have to have been reached, or one of
-        // the two claims below is about a call that never happened.
         assert!(
             observed.iter().any(|(hook, _)| *hook == "enabled"),
             "the level filter has to have been consulted"
@@ -2145,21 +1812,6 @@ mod tests {
         assert!(observed.iter().all(|(_, held)| !held), "{observed:?}");
     }
 
-    // The guard marks the route lost *before* it queues the failure, and the comment beside
-    // it says why: `fail` wakes the consumer, and a consumer that reads the health on being
-    // woken must not still be told a route is live. No other test checks the order:
-    // swapped, every assertion above still passes, because they all read the state after
-    // the thread has been joined, by which point both calls have run either way.
-    //
-    // What moves is what the woken consumer is told. Only one of the two calls finds a
-    // waker (the first one takes it), so the wake happens inside whichever runs first, and
-    // that is the one moment at which the two orders disagree. Reading `health()` from
-    // inside `wake` is how a test gets to stand there.
-    //
-    // It is not only a `health()` read that is at stake: the woken task's next act is to
-    // poll, and `poll_next` stamps the failure with the health as it stands then. Swapped,
-    // a consumer quick enough to poll before the second call lands takes an
-    // `Error` reporting a live notification route from a thread that has already died.
     #[test]
     fn a_panicking_guard_marks_the_route_lost_before_it_wakes_anyone() {
         struct Probe {
@@ -2185,7 +1837,6 @@ mod tests {
         let waker = Waker::from(Arc::clone(&probe));
         let mut cx = Context::from_waker(&waker);
 
-        // Take the subscription snapshot, then park with the waker registered.
         assert!(shared.poll_next(&mut cx).is_ready());
         assert!(shared.poll_next(&mut cx).is_pending());
 
@@ -2198,9 +1849,6 @@ mod tests {
         };
         assert!(result.is_err());
 
-        // Exactly one wake, and the route was already lost when it arrived. The count is
-        // part of the claim: a second entry would mean the first call did not take the
-        // waker, and then the order below is not the one this test stands on.
         assert_eq!(
             *probe.live_at_wake.lock().unwrap(),
             vec![false],
@@ -2208,22 +1856,6 @@ mod tests {
         );
     }
 
-    // The sibling above stands on one half of a rule the crate states at `emit`: foreign code
-    // must not run under this mutex. `degrade`, `fail` and `mark_no_live_notifications` all
-    // `drop(state)` before `waker.wake()`, and that test holds it by reading `health()` from
-    // inside `wake`.
-    //
-    // The other half is `poll_next`. It parks by storing the waker, and the store runs two
-    // pieces of executor code with the lock held: `Waker::clone`, and the drop of whatever
-    // waker was parked before. `Waker::from(Arc<W>)` makes the second one `W`'s own `Drop`,
-    // so it is not exotic executor internals: it is ordinary user code. One that reaches
-    // back for `ProxyWatcher::state` blocks on a lock its own thread holds, and
-    // `std::sync::Mutex` is not reentrant: a deadlock, not a wrong answer.
-    //
-    // The probe has to be `try_lock` rather than a real re-entry, or the test would hang
-    // instead of failing. Only the drop is observable from safe code; `Waker::clone` on an
-    // `Arc`-backed waker is a refcount bump with no user hook, but the same two lines move
-    // both out from under the lock.
     #[test]
     fn parking_never_runs_executor_code_under_the_state_mutex() {
         struct Probe {
@@ -2251,8 +1883,6 @@ mod tests {
         });
 
         let waker = Waker::from(Arc::clone(&probe));
-        // Take the subscription snapshot, then park: the second poll is the one that stores
-        // a clone of the probe's waker.
         assert!(
             shared
                 .poll_next(&mut Context::from_waker(&waker))
@@ -2263,7 +1893,6 @@ mod tests {
                 .poll_next(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        // Leave the parked clone as the only reference, so replacing it is what runs `Drop`.
         drop(waker);
         drop(probe);
 
@@ -2274,7 +1903,6 @@ mod tests {
         );
 
         let observed = held_at_drop.lock().unwrap();
-        // Not vacuous: a probe that was never dropped asserts nothing below.
         assert_eq!(
             observed.len(),
             1,
@@ -2283,8 +1911,6 @@ mod tests {
         assert!(observed.iter().all(|held| !held), "{observed:?}");
     }
 
-    // A cheap-to-construct error: its variant does not matter to [`watch_fail_soft`],
-    // only whether establishing the route returned `Err` at all.
     fn some_error() -> Error {
         Error::Unsupported
     }
@@ -2311,7 +1937,6 @@ mod tests {
             );
         }
 
-        // Reachable, the route's own failure is `watch_fail_soft`'s to judge.
         let failed = || Err::<(), _>(Error::Unsupported);
         assert!(matches!(
             watch_fail_soft_reachable(|| Ok(()), true, None, failed),
@@ -2381,32 +2006,6 @@ mod tests {
         }
     }
 
-    // [`fatal_watch_error`] must say what to do about it, not just that it
-    // failed, and must not lose either the caller-supplied `why_no_fallback` or `what`.
-    #[test]
-    fn fatal_watch_error_names_the_fix_and_keeps_the_context() {
-        let error = fatal_watch_error(
-            "opening or arming the HKCU Internet Settings key",
-            "HKCU is Windows' only mandatory proxy source",
-            some_error(),
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("poll_interval"),
-            "the error should point at the fix: {message}"
-        );
-        assert!(
-            message.contains("opening or arming the HKCU Internet Settings key"),
-            "the error should still say what failed: {message}"
-        );
-        assert!(
-            message.contains("HKCU is Windows' only mandatory proxy source"),
-            "the error should still say why there is no fallback: {message}"
-        );
-    }
-
-    // A source reported through [`Shared::degrade`] shows up in [`Shared::health`], and
-    // reporting it twice does not duplicate it.
     #[test]
     fn shared_degrade_is_idempotent() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -2416,18 +2015,43 @@ mod tests {
         assert!(health.has_live_notifications);
         assert!(!health.stopped);
 
-        shared.degrade(ProxyConfigSource::GroupPolicy);
-        shared.degrade(ProxyConfigSource::GroupPolicy);
+        shared.degrade(ProxyStore::GroupPolicy);
+        shared.degrade(ProxyStore::GroupPolicy);
         let health = shared.health();
-        assert_eq!(health.degraded, vec![ProxyConfigSource::GroupPolicy]);
-        // One route degrading is not every route degrading, and degrading is not
-        // closing: the thread reporting the loss is still running.
+        assert_eq!(health.degraded, vec![ProxyStore::GroupPolicy]);
         assert!(health.has_live_notifications);
         assert!(!health.stopped);
     }
 
-    // [`Shared::mark_no_live_notifications`] is a one-way flag: nothing ever needs
-    // to clear it, since no backend re-establishes a route once it has degraded.
+    #[test]
+    fn every_source_read_from_a_degraded_store_is_degraded() {
+        let health = WatchHealth {
+            degraded: vec![
+                ProxyStore::Registry,
+                ProxyStore::SystemConfiguration,
+                ProxyStore::Kioslaverc,
+            ],
+            ..live_construction_health()
+        };
+        for source in [
+            ProxyConfigSource::Registry,
+            ProxyConfigSource::RegistryLan,
+            ProxyConfigSource::SystemConfigurationSetup,
+            ProxyConfigSource::SystemConfigurationState,
+            ProxyConfigSource::Kioslaverc,
+            ProxyConfigSource::KioslavercEnv,
+        ] {
+            assert!(health.is_degraded(source), "{source:?}");
+        }
+        for source in [
+            ProxyConfigSource::GroupPolicy,
+            ProxyConfigSource::GSettings,
+            ProxyConfigSource::Env,
+        ] {
+            assert!(!health.is_degraded(source), "{source:?}");
+        }
+    }
+
     #[test]
     fn shared_mark_no_live_notifications_is_reflected_in_health() {
         let shared = Shared::new(ProxyConfig::direct());
@@ -2437,46 +2061,35 @@ mod tests {
         assert!(!shared.health().has_live_notifications);
     }
 
-    // [`merge_runtime_health`] must fold what [`Shared`] recorded into the
-    // construction-time result without disturbing an already-degraded source or ever
-    // flipping `has_live_notifications` back to `true`.
     #[test]
     fn merge_runtime_health_folds_in_new_state_without_disturbing_the_old() {
         let construction = WatchHealth {
-            degraded: vec![ProxyConfigSource::GroupPolicy],
+            degraded: vec![ProxyStore::GroupPolicy],
             has_live_notifications: true,
             poll_interval: None,
             stopped: false,
         };
 
-        // Nothing runtime-side yet: the construction-time value passes through.
         let health = merge_runtime_health(&construction, Vec::new(), false, false);
-        assert_eq!(health.degraded, vec![ProxyConfigSource::GroupPolicy]);
+        assert_eq!(health.degraded, vec![ProxyStore::GroupPolicy]);
         assert!(health.has_live_notifications);
 
-        // A runtime degrade adds an entry; a duplicate is not added twice.
         let health = merge_runtime_health(
             &construction,
-            vec![ProxyConfigSource::Registry, ProxyConfigSource::GroupPolicy],
+            vec![ProxyStore::Registry, ProxyStore::GroupPolicy],
             false,
             false,
         );
         assert_eq!(
             health.degraded,
-            vec![ProxyConfigSource::GroupPolicy, ProxyConfigSource::Registry]
+            vec![ProxyStore::GroupPolicy, ProxyStore::Registry]
         );
         assert!(health.has_live_notifications);
 
-        // Once every native route has degraded, `has_live_notifications` flips to
-        // `false`; the construction-time `true` never wins over it.
         let health = merge_runtime_health(&construction, Vec::new(), true, false);
         assert!(!health.has_live_notifications);
     }
 
-    // The polling configured by `poll_interval` runs *on* the backend thread, so a thread
-    // that stopped takes it with it. Without `stopped`, a watcher whose thread panicked
-    // went on reporting `is_frozen() == false` on the strength of an interval no thread was
-    // waiting out any more, falsely reporting that changes could still be detected.
     #[test]
     fn a_poll_interval_stops_counting_once_the_thread_is_gone() {
         let construction = WatchHealth {
@@ -2489,14 +2102,36 @@ mod tests {
         let live = merge_runtime_health(&construction, Vec::new(), false, false);
         assert!(!live.is_frozen());
 
-        // What `ThreadGuard::drop` leaves behind after a panic: no live notifications,
-        // and the stream closed.
         let panicked = merge_runtime_health(&construction, Vec::new(), true, true);
         assert!(panicked.is_frozen());
         assert_eq!(
             panicked.poll_interval,
             Some(Duration::from_secs(30)),
             "the interval is still what the caller asked for"
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn the_failure_warning_holds_when_the_stream_closes_after_it() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let recorder = crate::trace::record::Recorder::default();
+        let subscriber = tracing_subscriber::registry().with(recorder.clone());
+        let shared = Arc::new(Shared::new(ProxyConfig::direct()));
+        tracing::subscriber::with_default(subscriber, || {
+            let guarded = Arc::clone(&shared);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = ThreadGuard::new(guarded);
+                panic!("the backend thread panics");
+            }));
+        });
+
+        let events = recorder.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.is(tracing::Level::WARN, &["error"])),
+            "{events:?}"
         );
     }
 }

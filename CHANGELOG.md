@@ -7,6 +7,67 @@ supported Rust version in force for that release.
 
 ## [Unreleased]
 
+MSRV unchanged: 1.88, with every feature. Breaking changes to the library's API, listed
+under `### Changed (breaking)`. The same machine and destination can route differently
+from 0.3.1; `### Routing answers that change` has each case.
+
+### Changed (breaking)
+
+- `ProxyMode` is replaced by `SourceRecord`; build a configuration with
+  `ProxyConfig::from_records`. `ProxyConfig::effective` is a method returning `Effective<'_>`.
+- `ProxyStep` is `Direct | Proxy(ProxyEndpoint)`, and `ProxyEndpoint::scheme_hint` is
+  `scheme: ProxyScheme`.
+- Renamed: `fallbacks` to `unreadable`, `to_mode` to `to_record`, `from_mode` to
+  `from_effective`, `with_scheme_hint` to `with_scheme`.
+- `WatchHealth::degraded` is a `Vec<ProxyStore>`, `watch_channel()` yields `WatchState`,
+  and `Error::PacNotSupported`'s `mode` is an `AutoConfigMode`.
+- `Error::InvalidProxyUrl` and the bindings' `ERR_INVALID_PROXY_URL` are removed.
+- `ProxyEnv::endpoint_for` is replaced by `entry_for`, and `ProxyEnv::per_scheme` holds a
+  malformed value as `ProxyEntry::Unusable`.
+- macOS, iOS, GNOME and KDE: a switched-off scheme has no entry in `ManualProxy::per_scheme`
+  instead of `ProxyEntry::Disabled`.
+- Linux: under GNOME or KDE, a build without that desktop's feature returns `Error::Unsupported`.
+- `parse_find_proxy_result("")` is `Ok([ProxyStep::Direct])`.
+- The crate ships no `proxy-watch-pac-worker` binary; a worker's `main` returns `pac::serve_worker()`. `pac-subprocess` is experimental.
+- `BypassRules::bypass_loopback` is `false` under `ImplicitBypass::Empty`, and
+  `require_explicit_port`, `ipv4_mapped_as_ipv4` and `strip_trailing_dot` are no longer public.
+
+### Added
+
+- On Windows, macOS and iOS, the static proxy beside a PAC or auto-detect setting is kept
+  in the record's `manual`.
+- `ProxyConfig::rejected`, `Error::PacUnusable`, `ProxyStore` and `ProxyConfigSource::Caller`.
+
+### Routing answers that change
+
+- **PAC**: a PAC URL that does not parse makes `resolve` return `Error::PacUnusable`.
+  `WinHttpPacResolver` falls back to the static proxy when the script cannot be downloaded.
+- **PAC scripts**: port 0 in a `PROXY` answer is kept, except through `WinHttpPacResolver`.
+  `isInNet`, `dnsResolve` and `isResolvable` read IPv4 only as dotted quads
+  without leading zeros. A return value that is not a string (`[]`) is `PacInvalidResult`
+  instead of `DIRECT`.
+- **SOCKS**: the SOCKS version read from some OS settings changed; the crate docs list it
+  per source.
+- **Empty values**: an empty `*_proxy` variable or Windows `ProxyServer` entry is unset
+  instead of direct.
+- **Bypass**: entries ending in `:` with no port, and CIDR entries whose address is not one
+  (`1.2.3.08/32`), are rejected, as is an entry with a label that IDNA maps to nothing
+  (`\u{ad}.example.com`, read before as `.example.com`). An IPv4 host in `redis://10.1.2.3/` matches address and
+  CIDR entries.
+- **macOS and iOS**: the reading of proxy values and `ExceptionsList` changed. In the
+  `Setup:` scope, a PAC URL beside auto-discovery is used.
+- **Windows**: `ProxyEnable` under HKCU is read whatever its registry type.
+- **GNOME and KDE**: GNOME port `0` and a KDE value without scheme or port use the
+  scheme's default port.
+
+### Fixed
+
+- GNOME: leaks and a hang around watchers during setting changes.
+- PAC: a `pac-subprocess` worker exits with its parent, and `fork` or a stuck QuickJS
+  built-in no longer exhausts evaluation slots.
+- Watch health: GNOME without a session bus and removed KDE directories are reported as
+  degraded; a non-UTF-8 `kioslaverc` is read instead of failing.
+
 ## [0.3.1] - 2026-10-13
 
 MSRV unchanged: 1.88, with every feature. No change to the library's API. The same

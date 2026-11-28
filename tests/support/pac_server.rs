@@ -17,14 +17,12 @@ use proxy_watch::Url;
 /// Serves one fixed body on `127.0.0.1` to every request, until dropped.
 pub struct PacServer {
     address: SocketAddr,
-    /// Tells this server's URL apart from every other one's; see [`PacServer::url`].
     serial: u64,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PacServer {
-    /// Bind an ephemeral loopback port and start serving `body`.
     pub fn start(body: &'static str) -> Self {
         Self::spawn(Some(body))
     }
@@ -41,7 +39,6 @@ impl PacServer {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binding a loopback port");
         let address = listener.local_addr().expect("reading the bound port");
-        // Non-blocking accept is what lets the thread notice `stop` and exit.
         listener
             .set_nonblocking(true)
             .expect("switching the listener to non-blocking");
@@ -50,8 +47,6 @@ impl PacServer {
         let thread = {
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
-                // Accepted-but-unanswered sockets, held open so that the peer sees a
-                // stall rather than an immediate EOF.
                 let mut stalled = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -76,8 +71,6 @@ impl PacServer {
         }
     }
 
-    /// The URL the engine should download the script from.
-    ///
     /// The serial and the process id are in the path because WinHTTP caches a downloaded
     /// script under the URL it came from, and that cache belongs to the autoproxy service
     /// rather than to the session this file opens; dropping a `WinHttpPacResolver` does not
@@ -97,8 +90,6 @@ impl PacServer {
     }
 }
 
-/// Source of [`PacServer::serial`]. Unique within the run; the process id in the path
-/// covers the rest.
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for PacServer {
@@ -110,7 +101,6 @@ impl Drop for PacServer {
     }
 }
 
-/// Read the request headers (and discard them), then write the PAC file back.
 fn serve_one(mut stream: TcpStream, body: &str) {
     stream
         .set_nonblocking(false)

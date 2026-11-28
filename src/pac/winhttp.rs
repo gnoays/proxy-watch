@@ -1,19 +1,9 @@
-//! `pac-windows-native`: PAC/WPAD via WinHTTP (`cfg(windows)` + feature; no-op elsewhere).
-//!
-//! Not a [`PacEvaluator`](super::PacEvaluator): WinHTTP takes *where* the script lives
-//! (`WINHTTP_AUTOPROXY_OPTIONS`), not a JS body; separate API. Sole route that
-//! downloads/discovers for you (`winhttp.dll`); [`ProxyMode::PacInline`] goes
-//! to a JS engine.
-//! [`PacResolver`](super::PacResolver) routes a whole configuration between the two.
-//!
-//! Async `WinHttpGetProxyForUrlEx` is blocked on a manual-reset [`Event`] with a
-//! **bounded timeout** (cancel by closing the resolver; callback keeps its `Arc` alive).
-
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,106 +12,99 @@ use url::{Host, Url};
 use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_SUCCESS, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Networking::WinHttp::{
     ERROR_WINHTTP_AUTODETECTION_FAILED, ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT,
-    ERROR_WINHTTP_INTERNAL_ERROR, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ASYNC_RESULT,
-    WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_AUTOPROXY_AUTO_DETECT,
-    WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
-    WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE, WINHTTP_CALLBACK_FLAG_REQUEST_ERROR,
-    WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
-    WINHTTP_FLAG_ASYNC, WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS,
-    WINHTTP_INTERNET_SCHEME_SOCKS, WINHTTP_PROXY_RESULT, WINHTTP_PROXY_RESULT_ENTRY,
-    WINHTTP_RESET_ALL, WINHTTP_RESET_OUT_OF_PROC, WinHttpCloseHandle, WinHttpCreateProxyResolver,
-    WinHttpFreeProxyResult, WinHttpGetProxyForUrlEx, WinHttpGetProxyResult, WinHttpOpen,
-    WinHttpResetAutoProxy, WinHttpSetStatusCallback, WinHttpSetTimeouts,
+    ERROR_WINHTTP_INTERNAL_ERROR, ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ASYNC_RESULT, WINHTTP_AUTO_DETECT_TYPE_DHCP,
+    WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL,
+    WINHTTP_AUTOPROXY_OPTIONS, WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE,
+    WINHTTP_CALLBACK_FLAG_REQUEST_ERROR, WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE,
+    WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, WINHTTP_FLAG_ASYNC, WINHTTP_INTERNET_SCHEME_HTTP,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_INTERNET_SCHEME_SOCKS, WINHTTP_PROXY_RESULT,
+    WINHTTP_PROXY_RESULT_ENTRY, WINHTTP_RESET_ALL, WINHTTP_RESET_OUT_OF_PROC, WinHttpCloseHandle,
+    WinHttpCreateProxyResolver, WinHttpFreeProxyResult, WinHttpGetProxyForUrlEx,
+    WinHttpGetProxyResult, WinHttpOpen, WinHttpResetAutoProxy, WinHttpSetStatusCallback,
+    WinHttpSetTimeouts,
 };
 use windows::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 use windows::core::PCWSTR;
 
-use crate::config::{ProxyConfig, ProxyConfigSource};
+use crate::config::ProxyConfig;
 use crate::endpoint::{ProxyEndpoint, ProxyScheme};
 use crate::error::Error;
-use crate::mode::ProxyMode;
 use crate::resolve::ProxyStep;
+use crate::settings::{Effective, ManualProxy, PacSource};
 use crate::sys::win::ffi::{Event, wide, wide_ptr_to_string};
 
 use super::result::Chain;
 
-/// Default native resolution budget (5 s): same as
-/// [`DEFAULT_PAC_TIMEOUT`](super::DEFAULT_PAC_TIMEOUT), but also covers WPAD discovery and
-/// script download.
+/// Default native resolution budget (5 s), covering WPAD discovery and script download as
+/// well as evaluation.
 pub const DEFAULT_WINHTTP_PAC_TIMEOUT: Duration = Duration::from_secs(5);
 
-// The user agent WinHTTP reports while downloading a PAC script.
 const USER_AGENT: &str = "proxy-watch";
 
-/// Where WinHTTP looks for the PAC script (`WINHTTP_AUTOPROXY_OPTIONS`, not a body).
+/// Where WinHTTP looks for the PAC script (`WINHTTP_AUTOPROXY_OPTIONS`).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WinHttpPacSource {
-    /// WPAD: DHCP option 252, then `wpad.<domain>`. Miss → not an error
+    /// WPAD: DHCP option 252, then `wpad.<domain>`. Finding nothing is not an error
     /// ([`WinHttpPacResolver::resolve`]). Needs [`WinHttpPacResolver::with_wpad`].
     AutoDetect,
-    /// Explicit PAC URL ([`ProxyMode::Pac`]).
     Url(Url),
     /// WPAD first, then URL: Windows "auto-detect + script" both ticked. Needs
     /// [`WinHttpPacResolver::with_wpad`].
-    /// [`ProxyMode`] is single-valued; [`WinHttpPacResolver::resolve_config`] rebuilds
-    /// this for [`ProxyMode::WpadAutoDetect`] by re-reading the registry.
+    /// [`WinHttpPacResolver::resolve_config`] builds this for
+    /// a store with auto-detect on and a PAC URL beside it.
     AutoDetectThenUrl(Url),
 }
 
-// Masked like [`ProxyMode::Pac`]'s `Debug`: an `AutoConfigURL` read off a real machine
-// can carry `user:password@`, and this type is where that URL lands on its way into
-// WinHTTP. Deriving `Debug` would print what [`ProxyMode`] took care not to.
 impl fmt::Debug for WinHttpPacSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AutoDetect => f.write_str("AutoDetect"),
             Self::Url(url) => f
                 .debug_tuple("Url")
-                .field(&format_args!(
-                    "{}",
-                    crate::util::redact_userinfo(url.as_str())
-                ))
+                .field(&format_args!("{}", crate::util::MaskedUrl(url)))
                 .finish(),
             Self::AutoDetectThenUrl(url) => f
                 .debug_tuple("AutoDetectThenUrl")
-                .field(&format_args!(
-                    "{}",
-                    crate::util::redact_userinfo(url.as_str())
-                ))
+                .field(&format_args!("{}", crate::util::MaskedUrl(url)))
                 .finish(),
         }
     }
 }
 
 impl WinHttpPacSource {
-    /// [`ProxyMode::Pac`] → [`Url`](Self::Url), [`WpadAutoDetect`](ProxyMode::WpadAutoDetect)
-    /// → [`AutoDetect`](Self::AutoDetect); [`PacInline`](ProxyMode::PacInline) → `None`.
+    /// [`PacSource::Url`] → [`Url`](Self::Url), [`Effective::AutoDetect`] →
+    /// [`AutoDetect`](Self::AutoDetect); anything else, an
+    /// [`Inline`](PacSource::Inline) script included, → `None`.
     ///
     /// ```
     /// # #[cfg(all(windows, feature = "pac-windows-native"))] {
     /// use proxy_watch::pac::WinHttpPacSource;
-    /// use proxy_watch::{ProxyMode, Url};
+    /// use proxy_watch::{Effective, ProxyConfigSource, SourceRecord, Url};
     ///
-    /// let mode = ProxyMode::pac(Url::parse("http://wpad.corp/proxy.pac").unwrap());
-    /// assert!(matches!(WinHttpPacSource::from_mode(&mode), Some(WinHttpPacSource::Url(_))));
+    /// let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
+    /// let record = SourceRecord::pac(ProxyConfigSource::Caller, url);
+    /// assert!(matches!(
+    ///     WinHttpPacSource::from_effective(record.effective()),
+    ///     Some(WinHttpPacSource::Url(_))
+    /// ));
     /// assert_eq!(
-    ///     WinHttpPacSource::from_mode(&ProxyMode::WpadAutoDetect),
+    ///     WinHttpPacSource::from_effective(Effective::AutoDetect),
     ///     Some(WinHttpPacSource::AutoDetect)
     /// );
-    /// assert_eq!(WinHttpPacSource::from_mode(&ProxyMode::Direct), None);
+    /// assert_eq!(WinHttpPacSource::from_effective(Effective::Direct), None);
     /// # }
     /// ```
     #[must_use]
-    pub fn from_mode(mode: &ProxyMode) -> Option<Self> {
-        match mode {
-            ProxyMode::Pac { url, .. } => Some(Self::Url(url.clone())),
-            ProxyMode::WpadAutoDetect => Some(Self::AutoDetect),
+    pub fn from_effective(effective: Effective<'_>) -> Option<Self> {
+        match effective {
+            Effective::Pac(PacSource::Url(url)) => Some(Self::Url(url.clone())),
+            Effective::AutoDetect => Some(Self::AutoDetect),
             _ => None,
         }
     }
 
-    // The `dwFlags` value for `WINHTTP_AUTOPROXY_OPTIONS`.
     fn flags(&self) -> u32 {
         match self {
             Self::AutoDetect => WINHTTP_AUTOPROXY_AUTO_DETECT,
@@ -140,61 +123,26 @@ impl WinHttpPacSource {
     }
 }
 
-// Whether a status code is the "WPAD found nothing" answer *for this request*.
-//
-// `ERROR_WINHTTP_AUTODETECTION_FAILED` can only mean a discovery miss when discovery was
-// asked for. A [`WinHttpPacSource::Url`] request names one place to look and has nothing to
-// discover, so the same code has to stay an error there: degrading it to `[Direct]` would
-// turn a failed PAC fetch into "no proxy" and silently bypass the proxy an administrator
-// configured. Windows reports a URL-side failure as
-// `ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT` instead, so the guard enforces the contract
-// stated on `resolve_raw` rather than repairing an observed answer.
 fn is_wpad_miss(flags: u32, status: u32) -> bool {
     status == ERROR_WINHTTP_AUTODETECTION_FAILED && flags & WINHTTP_AUTOPROXY_AUTO_DETECT != 0
 }
 
-// Convert the configured resolution budget into the timeout for the
-// `WaitForSingleObject` in [`WinHttpPacResolver::resolve_raw`].
-//
-// The clamp lands at `u32::MAX - 1`, not `u32::MAX`: the latter *is* `INFINITE`, so
-// saturating there would turn the bounded wait `resolve_raw` promises into an unbounded
-// one and [`Error::PacTimeout`] could never come from it. Only a `timeout` past roughly
-// fifty days reaches the saturation at all. Same shape as `poll_wait_millis` and
-// `debounce_wait_millis` in `src/sys/win/notify.rs`, for the same reason.
 fn wait_millis(timeout: Duration) -> u32 {
     u32::try_from(timeout.as_millis())
         .unwrap_or(u32::MAX)
-        .min(u32::MAX - 1)
+        .clamp(1, u32::MAX - 1)
 }
 
-// Convert the same budget into the four timeouts the WinHTTP session itself is given.
-//
-// Floored at 1, not 0, for the mirror of the reason [`wait_millis`] clamps below
-// `INFINITE`: `WinHttpSetTimeouts` documents "A value of 0 or -1 sets a time-out to wait
-// infinitely", so a budget shorter than a millisecond would truncate onto the
-// meaning [`WinHttpPacResolver::with_timeout`] refuses to let a caller ask for, and would
-// leave the session's name resolution, connect, send and receive unbounded for the life of
-// the resolver. Saturating at `i32::MAX` is safe at the other end: only a negative other
-// than -1 is rejected by the API.
 fn session_timeout_millis(timeout: Duration) -> i32 {
     i32::try_from(timeout.as_millis())
         .unwrap_or(i32::MAX)
         .max(1)
 }
 
-/// PAC/WPAD via `WinHttpGetProxyForUrlEx`. Reuse one session; the cache it does *not*
-/// bound is described on [`resolve`](Self::resolve).
+/// PAC and WPAD through `WinHttpGetProxyForUrlEx`. Reuse one resolver.
 ///
-/// [`Pac`](ProxyMode::Pac) / [`WpadAutoDetect`](ProxyMode::WpadAutoDetect): native fetch;
-/// WPAD only after [`with_wpad(true)`](Self::with_wpad).
-/// [`PacInline`](ProxyMode::PacInline): a JS engine, [`PacResolver`](super::PacResolver)
-/// routes it there and the rest here. Direct/Manual:
-/// [`resolve_config`](Self::resolve_config).
-/// [`resolve_config`](Self::resolve_config) answers a hostless URL Direct, except
-/// [`PacInline`](ProxyMode::PacInline): that one is [`Error::PacNotSupported`] whether or
-/// not the URL has a host. [`resolve`](Self::resolve) does not short-circuit it; see its
-/// doc.
-/// **[`PacPolicy`](super::PacPolicy) does not apply**: real DNS/local IP.
+/// WPAD needs [`with_wpad(true)`](Self::with_wpad). [`PacPolicy`](super::PacPolicy) does
+/// not apply: the script sees real DNS and the real local address.
 #[derive(Debug)]
 pub struct WinHttpPacResolver {
     session: Session,
@@ -203,22 +151,21 @@ pub struct WinHttpPacResolver {
 }
 
 impl WinHttpPacResolver {
-    /// Open a session with the default [`DEFAULT_WINHTTP_PAC_TIMEOUT`] budget.
+    /// Open a session with the [`DEFAULT_WINHTTP_PAC_TIMEOUT`] budget.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when `WinHttpOpen`, `WinHttpSetTimeouts` or
-    /// `WinHttpSetStatusCallback` fails.
+    /// [`Error::Io`] when WinHTTP cannot open or configure the session.
     pub fn new() -> Result<Self, Error> {
         Self::with_timeout(DEFAULT_WINHTTP_PAC_TIMEOUT)
     }
 
-    /// Open a session; zero `timeout` → [`Error::PacTimeout`] (not "unlimited").
+    /// Open a session with a per-resolution budget.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] (`WinHttpOpen` / `SetTimeouts` / `SetStatusCallback`) or
-    /// [`Error::PacTimeout`] when `timeout` is zero.
+    /// [`Error::PacTimeout`] when `timeout` is zero (it does not mean unlimited), or
+    /// [`Error::Io`] as for [`new`](Self::new).
     pub fn with_timeout(timeout: Duration) -> Result<Self, Error> {
         if timeout.is_zero() {
             return Err(Error::PacTimeout { timeout });
@@ -231,82 +178,75 @@ impl WinHttpPacResolver {
         })
     }
 
-    /// The per-resolution budget.
     #[must_use]
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Allow WPAD discovery. Off by default: discovery asks the local network where the
-    /// PAC script is, and whoever answers for `wpad` or DHCP option 252 there chooses the
-    /// proxy. Off, [`WpadAutoDetect`](ProxyMode::WpadAutoDetect) with a host and the
-    /// [`AutoDetect`](WinHttpPacSource::AutoDetect) /
-    /// [`AutoDetectThenUrl`](WinHttpPacSource::AutoDetectThenUrl) sources are
-    /// [`Error::PacNotSupported`]; a hostless URL is still Direct.
+    /// Allow WPAD discovery. Off by default: whoever answers for `wpad` or DHCP option 252
+    /// on the local network chooses the proxy. While off, a WPAD source is
+    /// [`Error::PacNotSupported`].
     #[must_use]
     pub fn with_wpad(mut self, wpad: bool) -> Self {
         self.wpad = wpad;
         self
     }
 
-    /// Whether WPAD discovery is allowed.
     #[must_use]
     pub fn wpad(&self) -> bool {
         self.wpad
     }
 
-    /// Flush what the WinHTTP autoproxy service remembers (discovered and downloaded
-    /// scripts, and the WPAD misses) so that the next resolution discovers and downloads
-    /// afresh. Call it after the network changes.
+    /// Flush the WinHTTP autoproxy service's cache (scripts and WPAD misses) so the next
+    /// resolution discovers and downloads afresh; call it after a network change. The cache
+    /// is the service's, so this is machine-wide. Windows 8 or later.
     ///
-    /// This is `WinHttpResetAutoProxy` with `WINHTTP_RESET_ALL |
-    /// WINHTTP_RESET_OUT_OF_PROC`.
-    /// The cache it clears belongs to the service, not to this resolver, so the reset is
-    /// **machine-wide**: every process that resolves through the service fetches again.
-    /// Opening a new resolver does not do this; the service outlives the session.
+    /// The service ignores a reset within 30 s of the last one, so such a call is not made
+    /// and returns [`AutoProxyReset::TooSoon`]. Only this process's resets are counted, and
+    /// one that fails counts too: a service that refuses a reset is not asked again at once.
     ///
-    /// Microsoft documents that a reset within 30 seconds of the previous one returns
-    /// success and does nothing. A call inside that window is therefore not made, and
-    /// [`AutoProxyReset::TooSoon`] says how long to wait. The window counts resets made
-    /// through this crate in this process; one made by another process is invisible here,
-    /// and a reset requested right after it can still be dropped by the service.
+    /// A reset does not wait for resolutions and they do not wait for it. One already running,
+    /// or started on another thread before this returns, can answer from the cache as it was
+    /// before the reset. A resolution started after this returns comes after the reset.
     ///
-    /// Windows 8 / Server 2012 or later.
+    /// When the service has stopped answering, this call waits on the service and can take
+    /// far longer than any resolution budget; it has no timeout of its own.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when `WinHttpResetAutoProxy` fails.
+    /// [`Error::Io`] when WinHTTP cannot open a session for the reset, or when
+    /// `WinHttpResetAutoProxy` fails.
     pub fn reset_auto_proxy(&self) -> Result<AutoProxyReset, Error> {
-        let mut last = LAST_RESET.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if let Some(retry_after) = reset_wait(*last, now) {
-            return Ok(AutoProxyReset::TooSoon { retry_after });
+        {
+            let mut last = LAST_RESET.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if let Some(retry_after) = reset_wait(*last, now) {
+                return Ok(AutoProxyReset::TooSoon { retry_after });
+            }
+            *last = Some(now);
         }
-        // SAFETY: `self.session` owns a live session handle from `WinHttpOpen` for as long
-        // as `self` exists.
+        let session = ResetSession::open()?;
+        // SAFETY: `session.0` is a live session handle, closed when `session` drops.
         let status = unsafe {
-            WinHttpResetAutoProxy(
-                self.session.0,
-                WINHTTP_RESET_ALL | WINHTTP_RESET_OUT_OF_PROC,
-            )
+            WinHttpResetAutoProxy(session.0, WINHTTP_RESET_ALL | WINHTTP_RESET_OUT_OF_PROC)
         };
         if status != ERROR_SUCCESS.0 {
             return Err(winhttp_error("WinHttpResetAutoProxy", status));
         }
-        *last = Some(now);
         Ok(AutoProxyReset::Requested)
     }
 
-    /// Resolve `url` via `source`. Full `FindProxyForURL` chain → [`ProxyStep`]s
-    /// (HTTP/HTTPS/SOCKS**4**; `fProxy == FALSE` → Direct; FTP skipped; repeats collapse,
-    /// as in [`parse_find_proxy_result`](super::parse_find_proxy_result), so the chain can
-    /// be shorter than the entry count WinHTTP reported).
+    /// Resolve `url` via `source` and return the full `FindProxyForURL` chain as
+    /// [`ProxyStep`]s. HTTP, HTTPS and SOCKS**4** entries become proxies, `fProxy == FALSE`
+    /// becomes Direct, and FTP entries are skipped. Repeats collapse, as in
+    /// [`parse_find_proxy_result`](super::parse_find_proxy_result), so the chain can be
+    /// shorter than the entry count WinHTTP reported.
     ///
     /// WinHTTP splits the script's result itself, and its answers differ from
     /// [`parse_find_proxy_result`](super::parse_find_proxy_result)'s wherever the result is
     /// spaced or split unusually. Among them: `PROXY\u{a0}a:1` is `a:1` here (a no-break space
-    /// ends the keyword), `PROXY a:1\r\nPROXY b:2` has no `b:2` (a line break does not
-    /// separate candidates), and nothing past the first `DIRECT` arrives, so
+    /// ends the keyword), `PROXY a:1\r\nPROXY b:2` is `a:1` here and an error there, and
+    /// nothing past the first `DIRECT` arrives, so
     /// `PROXY a:1; DIRECT; PROXY b:2` has no `b:2` either.
     ///
     /// `ERROR_WINHTTP_AUTODETECTION_FAILED` → `[Direct]`, but only from a `source` that
@@ -316,24 +256,19 @@ impl WinHttpPacResolver {
     /// A hostless URL (`mailto:`, `data:`) is passed to `FindProxyForURL` with an empty
     /// host, as in [`pac::evaluate`](super::evaluate).
     /// [`resolve_config`](Self::resolve_config) returns Direct for hostless URLs without
-    /// evaluation because it resolves a whole configuration; this method evaluates the
-    /// `source` selected by the caller.
+    /// evaluation.
     ///
-    /// Asking twice can be answered once. What WinHTTP caches is the autoproxy URL and the
-    /// script; a repeat resolution re-runs that script rather than fetching it again, and
-    /// a WPAD miss is remembered for as long as the session lives. The call that would
-    /// bypass the cache is not made: it hands the user's credentials to whatever WPAD
-    /// found. Dropping the resolver does not flush it: `WinHttpGetProxyForUrlEx` "always
-    /// executes out-of-process", and with that service active Microsoft's AutoProxy Cache
-    /// topic puts the cached URL and script "available to the whole computer": typically
-    /// until the machine's IP address changes. [`reset_auto_proxy`](Self::reset_auto_proxy)
-    /// flushes it, machine-wide. Unlike [`ProxyConfig`] the result carries no capture time
-    /// to say which fetch it came from.
+    /// A second resolution can reuse what the first one cached. WinHTTP caches the autoproxy
+    /// URL and the script. A repeat resolution re-runs the cached script without fetching it,
+    /// and a WPAD miss stays cached for as long as the session lives. Dropping the resolver
+    /// does not flush the cache. The cached URL and script are shared machine-wide, typically
+    /// until the machine's IP address changes. [`reset_auto_proxy`](Self::reset_auto_proxy) flushes it, machine-wide. Unlike
+    /// [`ProxyConfig`], the result carries no capture time to say which fetch it came from.
     ///
-    /// A [`PacTimeout`](Error::PacTimeout) cancels the resolution without finishing it: the
-    /// abandoned operation goes on draining behind this session, and a retry issued at once
-    /// can spend its own budget waiting behind that rather than on the script. Widen the
-    /// timeout or wait before retrying.
+    /// A [`PacTimeout`](Error::PacTimeout) closes the resolver handle, but the
+    /// PAC download keeps running in WinHTTP's AutoProxy service, which serves the whole
+    /// machine. Resolutions of the same PAC URL share that download, so a retry issued at once
+    /// waits behind it and can spend its own budget there.
     ///
     /// # Errors
     ///
@@ -344,117 +279,49 @@ impl WinHttpPacResolver {
     pub fn resolve(&self, url: &Url, source: &WinHttpPacSource) -> Result<Vec<ProxyStep>, Error> {
         match self.resolve_raw(url, source)? {
             WpadOutcome::Resolved(steps) => Ok(steps),
-            // See this method's own doc: a genuine WPAD miss is not an error.
             WpadOutcome::AutoDetectionFailed => Ok(vec![ProxyStep::Direct]),
         }
     }
 
-    // Distinguishes genuine AUTODETECTION_FAILED from a script's own DIRECT (fallback needs that).
-    //
-    // Not an error, synchronously either: `WinHttpGetProxyForUrlEx` need not go asynchronous
-    // to fail detection. WinHTTP remembers a WPAD miss for the life of the session, so a
-    // second call on one session can hand back `ERROR_WINHTTP_AUTODETECTION_FAILED` from the
-    // call itself, with no callback. The status means the same thing on both paths and is
-    // mapped the same way; only the callback context reference is reclaimed differently.
     fn resolve_raw(&self, url: &Url, source: &WinHttpPacSource) -> Result<WpadOutcome, Error> {
         if !self.wpad && source.flags() & WINHTTP_AUTOPROXY_AUTO_DETECT != 0 {
-            return Err(Error::PacNotSupported { mode: "wpad" });
+            return Err(Error::PacNotSupported {
+                mode: crate::AutoConfigMode::Wpad,
+            });
         }
         let resolver = Resolver::create(&self.session)?;
+        let flags = source.flags();
 
-        // Both buffers must outlive the call; `options` only borrows them.
-        //
-        // The *config* URL is not touched: that is the address this crate asks WinHTTP to
-        // fetch, not something a script gets to read.
-        let url_w = wide(&query_url(url));
-        let config_url_w = source.url().map(|url| wide(url.as_str()));
+        let pending = Arc::new(Pending::new(url, source)?);
+        let context = register(&pending);
 
-        let options = WINHTTP_AUTOPROXY_OPTIONS {
-            dwFlags: source.flags(),
-            dwAutoDetectFlags: if source.flags() & WINHTTP_AUTOPROXY_AUTO_DETECT == 0 {
-                0
-            } else {
-                WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A
-            },
-            lpszAutoConfigUrl: PCWSTR(config_url_w.as_ref().map_or(ptr::null(), Vec::as_ptr)),
-            lpvReserved: ptr::null_mut(),
-            dwReserved: 0,
-            // WinHTTP's "AutoProxy Cache" topic gives two steps: call with FALSE, and on
-            // `ERROR_WINHTTP_LOGIN_FAILURE` call again with TRUE. Only step 1 is taken
-            // here. TRUE is also what stops WinHTTP caching the autoproxy URL and script
-            // at all under the out-of-process service the `Ex` form always uses, but
-            // performance is not why step 2 is skipped: it hands the user's domain
-            // credentials to whatever WPAD pointed at, so a PAC file behind an
-            // NTLM/Negotiate challenge is left unfetched in a proxy *detection* library.
-            fAutoLogonIfChallenged: false.into(),
-        };
-
-        let pending = Arc::new(Pending::new()?);
-        // One strong reference is handed to WinHTTP as the callback context. It is
-        // reclaimed by the callback, or here when no callback will run.
-        let context = Arc::into_raw(Arc::clone(&pending));
-
-        // SAFETY: `resolver` is a live proxy resolver handle, `url_w` and `config_url_w`
-        // are NUL terminated UTF-16 buffers that outlive the call, `options` borrows only
-        // those buffers, and `context` is a pointer from `Arc::into_raw` whose referent
-        // outlives every callback because the callback owns a strong reference to it.
+        // SAFETY: `resolver` is open. The URL is NUL-terminated and the options are fully
+        // initialised by `Pending::new`; both belong to `pending`, which `IN_FLIGHT` holds
+        // until the terminal callback, so they outlive this function's return on a timeout.
+        // `context` is a key into `IN_FLIGHT`, never dereferenced.
         let status = unsafe {
             WinHttpGetProxyForUrlEx(
                 resolver.0,
-                PCWSTR(url_w.as_ptr()),
-                &raw const options,
-                Some(context as usize),
+                PCWSTR(pending.url.as_ptr()),
+                &raw const pending.options,
+                Some(context),
             )
         };
 
         if status != ERROR_IO_PENDING.0 {
-            // The call did not go asynchronous, so `status_callback` will never run for it
-            // and no other owner holds the reference we just handed out. Microsoft's docs
-            // do not state this rule explicitly, and this branch is rarely exercised in
-            // practice (see the WPAD-miss discussion on this method's doc comment): the
-            // guarantee rests on the general WinHTTP contract that a synchronous return
-            // never also delivers an asynchronous notification for the same call.
-            // SAFETY: `context` came from `Arc::into_raw` above and has not been consumed.
-            unsafe { drop(Arc::from_raw(context)) };
-            // Mapped the same way as the async branch below; see "Not an error,
-            // synchronously either" on this method's doc comment.
-            if is_wpad_miss(options.dwFlags, status) {
+            drop(take(context));
+            if is_wpad_miss(flags, status) {
                 return Ok(WpadOutcome::AutoDetectionFailed);
             }
             if status != ERROR_SUCCESS.0 {
                 return Err(winhttp_error("WinHttpGetProxyForUrlEx", status));
             }
         } else {
-            // SAFETY: the event handle is owned by `pending`, which is alive here.
+            // SAFETY: `pending.done` is a live event handle.
             let waited =
                 unsafe { WaitForSingleObject(pending.done.raw(), wait_millis(self.timeout)) };
             if waited != WAIT_OBJECT_0 {
-                // Read before `drop(resolver)` below, which makes calls of its own that
-                // may overwrite it. Only a timeout is reported as one: `WAIT_FAILED` is
-                // the wait itself breaking, and calling that a slow script would send a
-                // caller retrying a deadline that was never reached.
                 let failed = (waited != WAIT_TIMEOUT).then(std::io::Error::last_os_error);
-                // Closing the handle is the documented way to cancel a pending WinHTTP
-                // operation: `WinHttpGetProxyForUrlEx` lists
-                // `ERROR_WINHTTP_OPERATION_CANCELLED` as "usually because the handle on
-                // which the request was operating was closed before the operation
-                // completed". The callback still fires, and the reference it owns keeps
-                // `pending` alive until it does.
-                //
-                // Explicit, and before the return, because otherwise the order is the
-                // wrong way round. Locals drop in reverse declaration order and `resolver`
-                // is declared first, so falling out of here would free `url_w`,
-                // `config_url_w` and `options` while the operation was still in flight and
-                // close the handle only afterwards. Microsoft states no lifetime rule for
-                // this function's arguments: checked against the reference page, which
-                // annotates both pointers `[in]` and says nothing more, while the
-                // comparable case that does have a rule states it (`WinHttpSendRequest`'s
-                // `lpOptional`). "This function always executes out-of-process" argues the
-                // same way, since arguments that cross a process boundary have to be
-                // copied to get there. Neither is a guarantee: the in-process stub may
-                // return `ERROR_IO_PENDING` first and marshal from a worker afterwards.
-                // Cancelling first costs one line and means not needing the answer.
-                drop(resolver);
                 return Err(match failed {
                     Some(error) => Error::io("waiting for WinHTTP's proxy answer", error),
                     None => Error::PacTimeout {
@@ -463,7 +330,7 @@ impl WinHttpPacResolver {
                 });
             }
             let code = pending.status.load(Ordering::Acquire);
-            if is_wpad_miss(options.dwFlags, code) {
+            if is_wpad_miss(flags, code) {
                 return Ok(WpadOutcome::AutoDetectionFailed);
             }
             if code != ERROR_SUCCESS.0 {
@@ -472,8 +339,7 @@ impl WinHttpPacResolver {
         }
 
         let mut raw = WINHTTP_PROXY_RESULT::default();
-        // SAFETY: `resolver` is still open and `raw` is a valid, writable out-parameter.
-        // On success WinHTTP allocates the entry array, which `ProxyResult` frees.
+        // SAFETY: `resolver` is open, and `raw` is a valid out-pointer freed by `ProxyResult`.
         let status = unsafe { WinHttpGetProxyResult(resolver.0, &raw mut raw) };
         if status != ERROR_SUCCESS.0 {
             return Err(winhttp_error("WinHttpGetProxyResult", status));
@@ -481,127 +347,132 @@ impl WinHttpPacResolver {
         ProxyResult(raw).to_steps().map(WpadOutcome::Resolved)
     }
 
-    /// Like [`resolve_with_pac`](crate::resolve_with_pac) but WinHTTP fetches the script.
-    /// Direct/Manual → [`resolve`](crate::resolve()); hostless → Direct except
-    /// [`PacInline`](ProxyMode::PacInline) → [`Error::PacNotSupported`].
+    /// [`resolve_with_pac`](crate::resolve_with_pac) with WinHTTP fetching the script.
+    /// Direct and Manual go to [`resolve`](crate::resolve()); a hostless URL is Direct.
     ///
-    /// [`WpadAutoDetect`](ProxyMode::WpadAutoDetect) may re-read the live registry for
-    /// PAC URL / static fallback: not a pure function of `config` alone.
+    /// The settings after the first come from the store in force
+    /// ([`ProxyConfig::primary`]), so the answer depends on `config` and the network alone.
+    /// Auto-detect with a PAC URL beside it asks WinHTTP for WPAD, then that URL
+    /// ([`WinHttpPacSource::AutoDetectThenUrl`]). A WPAD miss answers with the static proxy
+    /// of the same store, or Direct without one.
+    ///
+    /// A PAC script that cannot be downloaded (`ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT`)
+    /// falls back to that static proxy. With no static proxy, the download failure is the
+    /// answer. A script that ran and failed, and a timeout, do not fall back.
     ///
     /// # Errors
     ///
-    /// [`Error::PacNotSupported`] for `PacInline`, and for `WpadAutoDetect` with a host
-    /// unless [`with_wpad(true)`](Self::with_wpad), plus [`resolve`](Self::resolve)'s
-    /// errors and, for the Direct/Manual arm this hands over,
-    /// [`resolve`](crate::resolve())'s, which is where [`Error::ProxyEntryUnusable`] comes
-    /// from.
+    /// [`Error::PacNotSupported`] for an [`Inline`](PacSource::Inline) script, with or without a
+    /// host, and beside discovery for a URL with a host; and for WPAD with a host unless [`with_wpad(true)`](Self::with_wpad); otherwise
+    /// [`resolve`](Self::resolve)'s errors, or [`resolve`](crate::resolve())'s for Direct,
+    /// static proxies and an [`Unusable`](PacSource::Unusable) script. An undownloadable script with a static proxy beside it returns that
+    /// proxy's [`resolve`](crate::resolve()) answer instead of the [`Error::Io`].
     pub fn resolve_config(&self, config: &ProxyConfig, url: &Url) -> Result<Vec<ProxyStep>, Error> {
-        let mode = &config.effective;
-        // Asked through `has_request_host`, not `Url::host`: the Direct/Manual arm below
-        // routes on the former, and the two disagree about a URL whose host was emptied.
+        let effective = config.effective();
         let has_host = crate::endpoint::has_request_host(url);
-        match mode {
-            ProxyMode::Direct | ProxyMode::Manual { .. } => crate::resolve::resolve(config, url),
-            ProxyMode::PacInline { .. } => Err(Error::PacNotSupported { mode: "pac-inline" }),
-            ProxyMode::WpadAutoDetect if !has_host => Ok(vec![ProxyStep::Direct]),
-            // Ahead of the registry read, so that a resolver with WPAD off answers the same
-            // whatever that read would have returned.
-            ProxyMode::WpadAutoDetect if !self.wpad => Err(Error::PacNotSupported { mode: "wpad" }),
-            ProxyMode::WpadAutoDetect => self.resolve_wpad_with_fallback(config, url),
-            _ => match WinHttpPacSource::from_mode(mode) {
-                Some(source) if has_host => self.resolve(url, &source),
-                Some(_) => Ok(vec![ProxyStep::Direct]),
-                // `ProxyMode` is `#[non_exhaustive]`; a variant added later that this
-                // engine has no answer for must say so rather than guess.
-                None => Err(Error::PacNotSupported { mode: "unknown" }),
-            },
+        match effective {
+            Effective::Direct | Effective::Manual(_) | Effective::Pac(PacSource::Unusable(_)) => {
+                crate::resolve::resolve_effective(effective, url)
+            }
+            Effective::Pac(PacSource::Inline(_)) => Err(Error::PacNotSupported {
+                mode: crate::AutoConfigMode::PacInline,
+            }),
+            Effective::AutoDetect if !has_host => Ok(vec![ProxyStep::Direct]),
+            Effective::AutoDetect if !self.wpad => Err(Error::PacNotSupported {
+                mode: crate::AutoConfigMode::Wpad,
+            }),
+            Effective::AutoDetect => self.resolve_wpad_with_fallback(config, url),
+            Effective::Pac(PacSource::Url(_)) if !has_host => Ok(vec![ProxyStep::Direct]),
+            Effective::Pac(PacSource::Url(pac_url)) => fall_back_when_undownloadable(
+                self.resolve(url, &WinHttpPacSource::Url(pac_url.clone())),
+                static_proxy(config),
+                url,
+            ),
         }
     }
 
-    // Resolve [`ProxyMode::WpadAutoDetect`] without confirming `Direct` when a PAC URL
-    // or a static proxy is configured beneath auto-detect.
     fn resolve_wpad_with_fallback(
         &self,
         config: &ProxyConfig,
         url: &Url,
     ) -> Result<Vec<ProxyStep>, Error> {
-        // `wpad_fallback` re-reads the per-user Windows store, so it may be called only
-        // when that store is what produced `effective`: not merely when something did. For
-        // a config this crate built the two always coincide: `in_precedence_order` puts
-        // `Registry` first and `from_ordered_sources` takes `effective` from the first
-        // entry.
-        // But `ProxyConfig::new` exists so a caller can resolve precedence itself, and
-        // nothing stops it handing over a snapshot whose effective `WpadAutoDetect` came
-        // from `GSettings`, `Kioslaverc` or either macOS scope: every one of which produces
-        // that mode, and none of which is a Windows registry. Re-reading on their behalf
-        // answers a question about another machine with this one's proxy. Matching on the
-        // mode alone was not enough either: the first entry carrying it may be a store this
-        // arm cannot read, and reading the one it can while calling it that entry's
-        // fallback is the same wrong answer wearing the right source. So the entry has to
-        // be `Registry` *and* carry the effective mode; anything else gets no fallback
-        // rather than an invented one, and WPAD is then all it asked for.
-        let (pac_url, beneath) =
-            if config.source(ProxyConfigSource::Registry) == Some(&config.effective) {
-                crate::sys::win::wpad_fallback()?
-            } else {
-                (None, ProxyMode::Direct)
-            };
-
-        let source = match &pac_url {
+        let pac = config
+            .primary()
+            .and_then(|record| record.settings.pac.as_ref());
+        if let Some(PacSource::Inline(_)) = pac {
+            return Err(Error::PacNotSupported {
+                mode: crate::AutoConfigMode::PacInline,
+            });
+        }
+        let pac_url = match pac {
+            Some(PacSource::Url(url)) => Some(url),
+            _ => None,
+        };
+        let source = match pac_url {
             Some(pac_url) => WinHttpPacSource::AutoDetectThenUrl(pac_url.clone()),
-            // Nothing usable configured as an `AutoConfigURL`: probe WPAD alone.
             None => WinHttpPacSource::AutoDetect,
         };
+        let manual = static_proxy(config);
 
-        match self.resolve_raw(url, &source)? {
-            WpadOutcome::Resolved(steps) => Ok(steps),
-            // WinHTTP reported `ERROR_WINHTTP_AUTODETECTION_FAILED`, so the answer is
-            // whatever was configured beneath auto-detect; a static proxy far more often
-            // than nothing, even when an `AutoConfigURL` sits between the two (see
-            // `wpad_fallback_beneath`). This arm is the only way down. An `AutoConfigURL`
-            // that fails with any other status (`ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT`,
-            // a script that throws) comes back from `resolve_raw` as that error, and the
-            // static proxy beneath it is not tried.
-            WpadOutcome::AutoDetectionFailed => match beneath {
-                ProxyMode::Manual { .. } => {
-                    // This mode is built here and dropped here, so any record it carries
-                    // beyond the one an `Error::ProxyEntryUnusable` clones is lost with it;
-                    // the caller still holds `WpadAutoDetect`. That error's `rejected` doc
-                    // names this arm as the exception to its reachability sentence; give it
-                    // somewhere else to go and the doc goes with it.
-                    let manual = ProxyConfig::from_source(ProxyConfigSource::Registry, beneath);
-                    crate::resolve::resolve(&manual, url)
-                }
-                // Nothing configured beneath auto-detect at all: a WPAD miss does
-                // mean direct here, the same answer `resolve` itself would give.
-                _ => Ok(vec![ProxyStep::Direct]),
+        match self.resolve_raw(url, &source) {
+            Ok(WpadOutcome::Resolved(steps)) => Ok(steps),
+            Ok(WpadOutcome::AutoDetectionFailed) => match manual {
+                Some(manual) => resolve_static(manual, url),
+                None => Ok(vec![ProxyStep::Direct]),
             },
+            Err(error) => fall_back_when_undownloadable(Err(error), manual, url),
         }
     }
 }
 
-/// What [`WinHttpPacResolver::reset_auto_proxy`] did.
+fn fall_back_when_undownloadable(
+    result: Result<Vec<ProxyStep>, Error>,
+    manual: Option<&ManualProxy>,
+    url: &Url,
+) -> Result<Vec<ProxyStep>, Error> {
+    match (result, manual) {
+        (Err(error), Some(manual)) if is_undownloadable(&error) => resolve_static(manual, url),
+        (result, _) => result,
+    }
+}
+
+fn is_undownloadable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Io { source, .. }
+            if source.raw_os_error() == Some(ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT as i32)
+    )
+}
+
+fn static_proxy(config: &ProxyConfig) -> Option<&ManualProxy> {
+    config
+        .primary()?
+        .settings
+        .manual
+        .as_ref()
+        .filter(|manual| manual.names_a_proxy())
+}
+
+fn resolve_static(manual: &ManualProxy, url: &Url) -> Result<Vec<ProxyStep>, Error> {
+    crate::resolve::resolve_effective(Effective::Manual(manual), url)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AutoProxyReset {
     /// The reset was handed to the autoproxy service.
     Requested,
-    /// The previous reset from this process was less than 30 seconds ago, inside the window
-    /// in which the service reports success and does nothing. No call was made.
+    /// The last reset from this process was under 30 s ago; no call was made.
     TooSoon {
         /// How long until a reset is accepted again.
         retry_after: Duration,
     },
 }
 
-// The spacing Microsoft documents between two `WinHttpResetAutoProxy` calls.
 const RESET_SPACING: Duration = Duration::from_secs(30);
 
-// When this process last had a reset accepted. Process-wide, because the window belongs to
-// the service rather than to a session.
 static LAST_RESET: Mutex<Option<Instant>> = Mutex::new(None);
 
-// How long a reset at `now` has to wait after one accepted at `last`, or `None` if it may go.
 fn reset_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
     let elapsed = now.saturating_duration_since(last?);
     RESET_SPACING
@@ -609,34 +480,14 @@ fn reset_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
         .filter(|wait| !wait.is_zero())
 }
 
-// The outcome [`WinHttpPacResolver::resolve_raw`] reports, distinguishing a genuine
-// `ERROR_WINHTTP_AUTODETECTION_FAILED` from every other terminal result: what
-// [`WinHttpPacResolver::resolve_wpad_with_fallback`] needs and
-// [`WinHttpPacResolver::resolve`] does not.
 #[derive(Debug)]
 enum WpadOutcome {
-    // WinHTTP produced an ordinary result: a script ran (however it answered) or a URL
-    // resolved via `WINHTTP_AUTOPROXY_CONFIG_URL`.
     Resolved(Vec<ProxyStep>),
-    // `ERROR_WINHTTP_AUTODETECTION_FAILED`: no DHCP option 252, no `wpad.<domain>`
-    // record, or the discovered script was unusable. Not an error, but also not a
-    // script's own answer: the distinction this variant exists to carry.
     AutoDetectionFailed,
 }
 
-// `context` must be text this crate wrote, and every call site passes a literal. The
-// requirement is the exit below, not the one above it: [`Error::pac_evaluation`] runs its
-// argument through the masking constructor, so a `context` that one day interpolated a URL
-// would still come out masked there; [`Error::io`] stores what it is handed. Written here
-// rather than at either exit because the exit that needs the rule is the one with nothing
-// in it to notice the rule being broken.
 fn winhttp_error(context: &str, code: u32) -> Error {
     if code == ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT {
-        // Through the masking constructor, for the reason `ProxyResult::steps` gives when
-        // it builds `PacInvalidResult` out of text this crate wrote: the variant promises
-        // in its own documentation that `reason` is masked at construction, and a promise
-        // that holds only because no `context` has yet interpolated a URL is one edit away
-        // from being false.
         return Error::pac_evaluation(format!(
             "{context}: the PAC script could not be executed by WinHTTP"
         ));
@@ -647,143 +498,116 @@ fn winhttp_error(context: &str, code: u32) -> Error {
     )
 }
 
-// The shared state of one in-flight `WinHttpGetProxyForUrlEx` call.
-#[derive(Debug)]
 struct Pending {
-    // Manual-reset: the waiter must be able to observe a completion that happened
-    // before it reached `WaitForSingleObject`.
     done: Event,
-    // The WinHTTP status code the callback saw, `ERROR_SUCCESS` on completion.
     status: AtomicU32,
+    url: Vec<u16>,
+    _config_url: Option<Vec<u16>>,
+    options: WINHTTP_AUTOPROXY_OPTIONS,
 }
 
-// SAFETY: the only thing in `Pending` that is not already `Sync` is the event handle, which
-// `Event` models as a raw `HANDLE`. `SetEvent` (from the WinHTTP callback thread) and
-// `WaitForSingleObject` (from the caller) are documented as safe to call concurrently on
-// the same event object, and neither side mutates the wrapper itself. The `Arc` is shared
-// so the callback can outlive a timed-out caller.
+// SAFETY: the pointer in `options` is into `_config_url`'s heap buffer, which this struct
+// owns and does not change, and an event handle is usable from any thread.
+unsafe impl Send for Pending {}
+// SAFETY: `SetEvent` and `WaitForSingleObject` are safe to call concurrently on the same event
+// handle without mutating `Pending`, and the buffers are only read.
 unsafe impl Sync for Pending {}
 
 impl Pending {
-    fn new() -> Result<Self, Error> {
+    fn new(url: &Url, source: &WinHttpPacSource) -> Result<Self, Error> {
+        let config_url = source.url().map(|url| wide(url.as_str()));
+        let options = WINHTTP_AUTOPROXY_OPTIONS {
+            dwFlags: source.flags(),
+            dwAutoDetectFlags: if source.flags() & WINHTTP_AUTOPROXY_AUTO_DETECT == 0 {
+                0
+            } else {
+                WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A
+            },
+            lpszAutoConfigUrl: PCWSTR(config_url.as_ref().map_or(ptr::null(), Vec::as_ptr)),
+            lpvReserved: ptr::null_mut(),
+            dwReserved: 0,
+            fAutoLogonIfChallenged: false.into(),
+        };
         Ok(Self {
             done: Event::new(true, "creating the PAC resolution completion event")?,
             status: AtomicU32::new(ERROR_SUCCESS.0),
+            url: wide(&query_url(url)),
+            _config_url: config_url,
+            options,
         })
     }
 
-    // Record the outcome and wake the waiter.
-    //
-    // The discarded `SetEvent` result is the same invariant the `SAFETY` note below states,
-    // read from the other side: the documented failure is an invalid handle, and the handle
-    // is live for as long as `self` is. Discarded rather than propagated because there is
-    // no caller here to receive the error: this runs on WinHTTP's callback thread, reached
-    // through a raw `extern "system"` function, and the caller that wants the answer is
-    // blocked in `WaitForSingleObject` inside `resolve_raw`.
-    //
-    // If the invariant were ever broken, the failure would not surface as itself: the
-    // waiter would sleep out its whole budget and return [`Error::PacTimeout`] for a
-    // resolution that had already finished: the status stored on the line above, and the
-    // proxy WinHTTP found, both discarded with it. That is a wrong error rather than a
-    // silent one, so it is visible; it just points at the clock instead of at the handle.
     fn finish(&self, code: u32) {
         self.status.store(code, Ordering::Release);
-        // SAFETY: `self.done` owns a live event handle for as long as `self` exists, and
-        // the caller of this function holds a strong reference to `self`.
+        // SAFETY: `self.done` owns a live handle and caller holds a strong reference to `self`.
         unsafe {
             let _ = SetEvent(self.done.raw());
         }
     }
 }
 
-// The session-wide status callback.
+static IN_FLIGHT: Mutex<BTreeMap<usize, Arc<Pending>>> = Mutex::new(BTreeMap::new());
+
+static NEXT_CONTEXT: AtomicUsize = AtomicUsize::new(1);
+
+fn register(pending: &Arc<Pending>) -> usize {
+    let context = NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(context, Arc::clone(pending));
+    context
+}
+
+fn take(context: usize) -> Option<Arc<Pending>> {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&context)
+}
+
 unsafe extern "system" fn status_callback(
     _handle: *mut c_void,
     context: usize,
     status: u32,
     info: *mut c_void,
-    _info_len: u32,
+    info_len: u32,
 ) {
     let code = match status {
         WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE => ERROR_SUCCESS.0,
-        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
-            if info.is_null() {
-                // Should not happen. Report something rather than claim success, but not
-                // `ERROR_WINHTTP_AUTODETECTION_FAILED`: `resolve_raw` maps that onto a
-                // non-error "go Direct", which would hide a genuine config-URL failure.
-                ERROR_WINHTTP_INTERNAL_ERROR
-            } else {
-                // SAFETY: for `WINHTTP_CALLBACK_STATUS_REQUEST_ERROR`, WinHTTP documents
-                // `lpvStatusInformation` as a pointer to a `WINHTTP_ASYNC_RESULT` that is
-                // valid for the duration of the callback.
-                unsafe { (*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError }
-            }
-        }
-        // Returning here must not consume the context reference, or a later real
-        // notification would use freed memory.
+        // SAFETY: WinHTTP passes `info_len` readable bytes at `info`, or null.
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => unsafe { async_error(info, info_len) },
         _ => return,
     };
-    if context == 0 {
-        return;
+    if let Some(pending) = take(context) {
+        pending.finish(code);
     }
-    // SAFETY: `context` is the pointer produced by `Arc::into_raw` in
-    // `WinHttpPacResolver::resolve_raw`, which transferred one strong reference to this
-    // callback. Reclaiming it twice would be a double free, and this rules it out:
-    // `WinHttpGetProxyForUrlEx`'s Remarks pair the two statuses this function acts on with
-    // the two outcomes of one pended call: "Once a callback of status
-    // WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE is returned, the application can call
-    // WinHttpGetProxyResult", and "If the call fails after returning ERROR_IO_PENDING then
-    // a callback of WINHTTP_CALLBACK_STATUS_REQUEST_ERROR will be issued". One pended call
-    // has one outcome, so the reference is reclaimed once and the allocation is still live.
-    // *Terminal* is the reading of that pairing rather than a sentence Microsoft writes
-    // (the same standing as the synchronous-return rule in `resolve_raw`), which is why the
-    // arm above returns without consuming the context for every other status, and why
-    // `Session::new` registers only these two flags.
-    let pending: Arc<Pending> = unsafe { Arc::from_raw(context as *const Pending) };
-    pending.finish(code);
 }
 
-// An owned WinHTTP session handle (`WinHttpOpen`), closed on drop.
-#[derive(Debug)]
-struct Session(*mut c_void);
+unsafe fn async_error(info: *const c_void, info_len: u32) -> u32 {
+    if info.is_null() || (info_len as usize) < size_of::<WINHTTP_ASYNC_RESULT>() {
+        return ERROR_WINHTTP_INTERNAL_ERROR;
+    }
+    // SAFETY: `info` is non-null and at least one `WINHTTP_ASYNC_RESULT` long.
+    unsafe { info.cast::<WINHTTP_ASYNC_RESULT>().read_unaligned() }.dwError
+}
 
-// SAFETY: an `HINTERNET` is process-wide state behind an opaque integer; it is `!Send` and
-// `!Sync` here only because it is modelled as a raw pointer, not because anything about the
-// handle is thread-affine.
-//
-// This rests on what Microsoft states, and that is less than the `Send`/`Sync` above would
-// suggest. Neither `WinHttpOpen`'s Remarks nor `WinHttpCreateProxyResolver` (which has no
-// Remarks at all) says a handle may be used from any thread; the reference pages were
-// checked for it rather than assumed. What "HINTERNET Handles in WinHTTP" does state is one
-// rule, and it is a caution rather than a guarantee: "These HINTERNET handles cannot be
-// closed while an API call using the handle is in progress. To avoid a race condition,
-// applications should protect the handle and prevent it from being closed for as long as
-// the API call is in progress."
-//
-// That rule is the one this impl has to answer, and ownership answers it without a lock.
-// The session handle is closed by `Session::drop` alone, `resolve` borrows the owner as
-// `&self`, and no `&self` method can run while the value is being dropped; through an
-// `Arc` no differently, since the last reference is what drops it. So the close cannot race
-// an in-progress call, for the same reason a `&mut` cannot coexist with a `&`. Resolver
-// handles never reach a second thread at all: each is a local of `resolve_raw`.
-//
-// Concurrent use from several threads is then inference, held openly as such. It rests on
-// the shape of the API rather than on a sentence: `WinHttpCreateProxyResolver` exists to
-// mint a per-operation child from one long-lived session, `WinHttpOpen`'s Remarks call a
-// single session "normally sufficient" for an application, and `WinHttpGetProxyForUrlEx`
-// "always executes out-of-process" and so is not resolving anything in the caller's own
-// address space. If that inference is ever wrong, the fix is a mutex around `Session`, not
-// a different lifetime.
+#[derive(Debug)]
+struct Session(*mut c_void, Mutex<()>);
+
+// SAFETY: the handle is closed only in `drop`, which cannot race a call borrowing `&self`.
+// That is the one rule "HINTERNET Handles in WinHTTP" states. Microsoft Learn says nothing
+// either way about calling one session from several threads at once, so `shared` makes those
+// calls one at a time. The resolutions themselves run on per-call resolver handles and are
+// not serialised.
 unsafe impl Send for Session {}
-// SAFETY: as above.
+// SAFETY: As above.
 unsafe impl Sync for Session {}
 
 impl Session {
-    // Open an asynchronous session that reaches the network without a proxy.
     fn open(timeout: Duration) -> Result<Self, Error> {
         let agent = wide(USER_AGENT);
-        // SAFETY: `agent` is a NUL terminated UTF-16 buffer that outlives the call; the
-        // two proxy arguments are unused with `WINHTTP_ACCESS_TYPE_NO_PROXY`.
+        // SAFETY: `agent` is a valid NUL-terminated string that outlives the call.
         let handle = unsafe {
             WinHttpOpen(
                 PCWSTR(agent.as_ptr()),
@@ -796,20 +620,15 @@ impl Session {
         if handle.is_null() {
             return Err(last_error("WinHttpOpen"));
         }
-        let session = Self(handle);
+        let session = Self(handle, Mutex::new(()));
 
         let millis = session_timeout_millis(timeout);
-        // Failure here *is* fatal: `millis` cannot be out of range, so the
-        // only remaining cause is a session handle that is not what `WinHttpOpen` just
-        // said it was, and every later call on it would fail too.
-        //
-        // SAFETY: `session` owns a live session handle.
+        // SAFETY: `session` owns a live handle. `WinHttpSetTimeouts` failure indicates an unusable
+        // session.
         unsafe { WinHttpSetTimeouts(session.0, millis, millis, millis, millis) }
             .map_err(|e| crate::sys::win::ffi::hresult_error("WinHttpSetTimeouts", e))?;
 
-        // SAFETY: `session` owns a live session handle and `status_callback` has the
-        // signature WinHTTP requires. Resolver handles created from this session inherit
-        // the callback.
+        // SAFETY: `session` owns a live handle and `status_callback` matches the WinHTTP signature.
         let previous = unsafe {
             WinHttpSetStatusCallback(
                 session.0,
@@ -818,37 +637,76 @@ impl Session {
                 0,
             )
         };
-        // `WINHTTP_INVALID_STATUS_CALLBACK` is `(WINHTTP_STATUS_CALLBACK)-1`, which the
-        // `windows` crate surfaces as a `Some` holding an unusable function pointer.
         if previous.is_some_and(|callback| callback as usize == usize::MAX) {
             return Err(last_error("WinHttpSetStatusCallback"));
         }
         Ok(session)
     }
+
+    fn shared<R>(&self, call: impl FnOnce(*mut c_void) -> R) -> R {
+        let _turn = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        call(self.0)
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `WinHttpOpen`, is owned solely by `self`, and every
-        // resolver handle derived from it is closed before the resolver struct is dropped.
+        // SAFETY: `self.0` is an owned session handle closed only after derived resolvers drop.
         unsafe {
             let _ = WinHttpCloseHandle(self.0);
         }
     }
 }
 
-// An owned proxy resolver handle (`WinHttpCreateProxyResolver`), closed on drop.
+struct ResetSession(*mut c_void);
+
+impl ResetSession {
+    fn open() -> Result<Self, Error> {
+        let agent = wide(USER_AGENT);
+        // SAFETY: `agent` is a valid NUL-terminated string that outlives the call.
+        let handle = unsafe {
+            WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                WINHTTP_FLAG_ASYNC,
+            )
+        };
+        if handle.is_null() {
+            return Err(last_error("WinHttpOpen"));
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for ResetSession {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned session handle with no derived handles, closed once.
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Resolver(*mut c_void);
 
 impl Resolver {
     fn create(session: &Session) -> Result<Self, Error> {
         let mut handle: *mut c_void = ptr::null_mut();
-        // SAFETY: `session` owns a live session handle and `handle` is a valid, writable
-        // out-parameter.
-        let status = unsafe { WinHttpCreateProxyResolver(session.0, &raw mut handle) };
+        let status = session.shared(|session| {
+            // SAFETY: `session` is the live session handle and `handle` is a valid out-pointer.
+            unsafe { WinHttpCreateProxyResolver(session, &raw mut handle) }
+        });
         if status != ERROR_SUCCESS.0 {
             return Err(winhttp_error("WinHttpCreateProxyResolver", status));
+        }
+        if handle.is_null() {
+            return Err(winhttp_error(
+                "WinHttpCreateProxyResolver returned no handle",
+                ERROR_WINHTTP_INTERNAL_ERROR,
+            ));
         }
         Ok(Self(handle))
     }
@@ -856,35 +714,32 @@ impl Resolver {
 
 impl Drop for Resolver {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `WinHttpCreateProxyResolver` and is owned solely by
-        // `self`. Closing it while an operation is still pending is the documented way to
-        // cancel that operation; WinHTTP defers the actual release until its own callback
-        // has run.
+        // SAFETY: `self.0` is an owned handle, closed once. A callback for it can still
+        // arrive after this returns (`WinHttpCloseHandle`: "the application must still be
+        // prepared to receive callbacks for the closed handle"); `status_callback` reads
+        // only `IN_FLIGHT`, which outlives every handle.
         unsafe {
             let _ = WinHttpCloseHandle(self.0);
         }
     }
 }
 
-// A `WINHTTP_PROXY_RESULT` whose entry array is released on drop.
 struct ProxyResult(WINHTTP_PROXY_RESULT);
 
 impl ProxyResult {
-    // Convert the entry array into an ordered fallback chain.
     fn to_steps(&self) -> Result<Vec<ProxyStep>, Error> {
         let count = self.0.cEntries as usize;
         let entries = if count == 0 || self.0.pEntries.is_null() {
             &[][..]
         } else {
-            // SAFETY: on success WinHTTP guarantees `pEntries` points at `cEntries`
-            // initialised entries, owned by `self` until `WinHttpFreeProxyResult`.
+            // SAFETY: `pEntries` points to `cEntries` valid entries owned by `self`.
             unsafe { std::slice::from_raw_parts(self.0.pEntries.cast_const(), count) }
         };
 
         let mut chain = Chain::new();
         for entry in entries {
-            // SAFETY: the entry belongs to the array borrowed above and its `pwszProxy`
-            // member is either null or a NUL terminated UTF-16 string owned by it.
+            // SAFETY: `entry` is within bounds, and `pwszProxy` is null or the NUL-terminated
+            // `LPWSTR` WinHTTP keeps until `self` frees the result.
             if let Some(step) = unsafe { entry_to_step(entry) } {
                 chain.push(step);
                 if chain.is_full() {
@@ -892,8 +747,6 @@ impl ProxyResult {
                 }
             }
         }
-        // This crate wrote the message itself, but it still goes through the masking
-        // constructor so `PacInvalidResult` is never built any other way.
         chain.finish().ok_or_else(|| {
             Error::pac_invalid_result(format!(
                 "WinHTTP returned {count} proxy entries, none of them usable"
@@ -904,81 +757,38 @@ impl ProxyResult {
 
 impl Drop for ProxyResult {
     fn drop(&mut self) {
-        // SAFETY: the structure was filled in by `WinHttpGetProxyResult` and is owned
-        // solely by `self`, so its entry array is released exactly once.
+        // SAFETY: `self.0` holds an allocated result entry array released exactly once.
         unsafe {
             WinHttpFreeProxyResult(&raw mut self.0);
         }
     }
 }
 
-// One `WINHTTP_PROXY_RESULT_ENTRY`, or `None` when it names no usable transport.
-//
-// # Safety
-//
-// `entry.pwszProxy` must be null or a NUL terminated UTF-16 string valid for the call.
 unsafe fn entry_to_step(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<ProxyStep> {
     if !entry.fProxy.as_bool() {
-        // `fBypass` distinguishes "the script said DIRECT" from "this destination is on
-        // the bypass list", which is a provenance detail `ProxyStep` does not model:
-        // either way the connection is made without a proxy.
         return Some(ProxyStep::Direct);
     }
 
     let scheme = match entry.ProxyScheme.0 {
         s if s == WINHTTP_INTERNET_SCHEME_HTTP.0 => ProxyScheme::Http,
         s if s == WINHTTP_INTERNET_SCHEME_HTTPS.0 => ProxyScheme::Https,
-        // WinHTTP has one SOCKS constant and PAC's bare `SOCKS` keyword is the Netscape
-        // original, i.e. SOCKS4: the same reading as `parse_find_proxy_result`.
         s if s == WINHTTP_INTERNET_SCHEME_SOCKS.0 => ProxyScheme::Socks4,
-        // `WINHTTP_INTERNET_SCHEME_FTP`, or anything a later Windows adds: not a proxy
-        // transport this crate models. Skipped like a junk PAC candidate rather than
-        // failing the whole chain.
         _ => return None,
     };
 
-    // SAFETY: forwarded from this function's own contract.
+    // SAFETY: Forwarded from `entry_to_step` caller invariants.
     let host_text = unsafe { wide_ptr_to_string(entry.pwszProxy.0) }?;
     let host = parse_proxy_host(host_text.trim())?;
-    // For a portless `PROXY` or `SOCKS` result WinHTTP fills the port in itself, with the
-    // numbers `default_port` gives, so the zero branch is not normally taken. Do not drop it
-    // for that: `ProxyPort` is a `u16` with no documented default, and port 0 is an endpoint
-    // that connects nowhere. The guard costs one comparison; removing it bets the whole
-    // native path on an undocumented WinHTTP habit.
     let port = if entry.ProxyPort == 0 {
         scheme.default_port()
     } else {
         entry.ProxyPort
     };
-    let endpoint = ProxyEndpoint::new(host, port).with_scheme_hint(scheme);
-    // Same table as `parse_find_proxy_result`'s, and neither caller keeps its own `_` arm
-    // over it: separate arms drift apart, and a `ProxyScheme` variant neither can produce
-    // today then becomes a SOCKS4 step here and a SOCKS5 one there.
-    Some(ProxyStep::from_endpoint(endpoint))
+    Some(ProxyStep::Proxy(
+        ProxyEndpoint::new(host, port).with_scheme(scheme),
+    ))
 }
 
-// The destination URL as `WinHttpGetProxyForUrlEx` is called with it.
-//
-// Sanitized for the same reason `pac::evaluate` sanitizes: WinHTTP hands this string to
-// `FindProxyForURL`, whose script is a WPAD-discovered or plain-HTTP-delivered artefact.
-//
-// A WebSocket destination also has its scheme mapped, because WinHTTP's resolver does not
-// accept one. Chromium measured that on Windows 10 build 16299 and still maps before every
-// call: `ChangeWebSocketSchemeToHttpScheme`, applied in
-// `ProxyResolverWinHttp::GetProxyForURL` in
-// `net/proxy_resolution/win/proxy_resolver_winhttp.cc`, whose comment adds that the
-// documented meaning of `ERROR_WINHTTP_UNRECOGNIZED_SCHEME` implies the same. Without it a
-// `ws:`/`wss:` request gets an error from a machine that has a perfectly good PAC answer
-// for it. The map is only on the string the native call sees; the QuickJS engine still
-// shows the script the scheme the caller asked about, which is also where Chromium draws
-// the line: its own evaluator does not rewrite.
-//
-// Matched on the scheme rather than on a `"ws"` prefix: `wsx:` is a URL `Url::parse`
-// accepts and no relation. Once matched, dropping those two characters and writing `http`
-// back is the whole mapping, the surviving `s` of `wss` landing where WHATWG's own pairing
-// puts it.
-// Sanitizing first changes nothing: `sanitize_url` keeps the path and query for `ws`
-// exactly as it does for `http`, and strips them for `wss` exactly as it does for `https`.
 fn query_url(url: &Url) -> String {
     let sanitized = crate::pac::sanitize_url(url);
     match url.scheme() {
@@ -987,11 +797,6 @@ fn query_url(url: &Url) -> String {
     }
 }
 
-// Parse the host of a proxy entry.
-//
-// WinHTTP hands back the address exactly as the script wrote it, so an IPv6 literal may
-// arrive bare (`::1`) rather than bracketed; [`Host::parse`] only accepts the bracketed
-// form, so the bare one is tried first.
 fn parse_proxy_host(text: &str) -> Option<Host> {
     if text.is_empty() {
         return None;
@@ -999,7 +804,6 @@ fn parse_proxy_host(text: &str) -> Option<Host> {
     if let Ok(address) = text.parse::<Ipv6Addr>() {
         return Some(Host::Ipv6(address));
     }
-    // `Host::parse` rejects empty domains before returning `Host::Domain`.
     Host::parse(text).ok()
 }
 
@@ -1010,11 +814,127 @@ fn last_error(context: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProxyConfigSource;
     use windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME;
 
-    // The window the service drops resets in: the first reset goes, one 10 s later waits the
-    // remaining 20 s, and one at exactly 30 s goes. A clock that reads earlier than the last
-    // reset waits the whole window rather than underflowing.
+    fn undownloadable() -> Error {
+        winhttp_error(
+            "resolving the proxy for a URL",
+            ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
+        )
+    }
+
+    fn target() -> Url {
+        Url::parse("http://example.com/").unwrap()
+    }
+
+    fn manual() -> ManualProxy {
+        let record =
+            crate::parse::windows_manual(ProxyConfigSource::Caller, "static.example:8080", "");
+        record.settings.manual.expect("a static proxy")
+    }
+
+    #[test]
+    fn an_undownloadable_script_falls_back_to_the_static_proxy_beside_it() {
+        let steps =
+            fall_back_when_undownloadable(Err(undownloadable()), Some(&manual()), &target())
+                .expect("the static proxy beside the PAC URL answers");
+        assert_eq!(
+            steps[0].endpoint().unwrap().authority(),
+            "static.example:8080"
+        );
+    }
+
+    #[test]
+    fn an_undownloadable_script_with_no_static_proxy_beside_it_stays_an_error() {
+        let error = fall_back_when_undownloadable(Err(undownloadable()), None, &target())
+            .expect_err("nothing beside the PAC URL to fall back to");
+        assert!(is_undownloadable(&error), "{error:?}");
+    }
+
+    #[test]
+    fn an_inline_script_beside_discovery_is_not_answered_from_discovery_alone() {
+        let settings = crate::ProxySettings {
+            auto_detect: true,
+            pac: Some(PacSource::Inline(
+                "function FindProxyForURL(u, h) { return 'PROXY p:1'; }".to_owned(),
+            )),
+            ..crate::ProxySettings::default()
+        };
+        let config = ProxyConfig::from_records(vec![crate::SourceRecord::new(
+            ProxyConfigSource::Caller,
+            settings,
+        )]);
+        let error = WinHttpPacResolver::new()
+            .unwrap()
+            .with_wpad(true)
+            .resolve_config(&config, &target())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::PacNotSupported {
+                    mode: crate::AutoConfigMode::PacInline
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_static_slot_that_names_no_proxy_is_no_static_proxy() {
+        let record =
+            crate::parse::windows_manual(ProxyConfigSource::Caller, "gopher=static.example:70", "");
+        assert!(record.settings.manual.is_some());
+        let config = ProxyConfig::from_records(vec![record]);
+        assert!(static_proxy(&config).is_none());
+    }
+
+    #[test]
+    fn only_an_undownloadable_script_falls_back() {
+        let manual = manual();
+        for error in [
+            winhttp_error("x", ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT),
+            winhttp_error("x", ERROR_WINHTTP_INTERNAL_ERROR),
+            Error::PacTimeout {
+                timeout: Duration::from_secs(1),
+            },
+        ] {
+            let result = fall_back_when_undownloadable(Err(error), Some(&manual), &target());
+            assert!(result.is_err(), "{result:?}");
+        }
+        let direct =
+            fall_back_when_undownloadable(Ok(vec![ProxyStep::Direct]), Some(&manual), &target());
+        assert_eq!(direct.unwrap(), vec![ProxyStep::Direct]);
+    }
+
+    #[test]
+    fn the_static_proxy_carries_its_record_s_drops() {
+        let dropped = crate::RejectedValue::new(
+            crate::diagnostic::RejectionKind::InvalidProxyEndpoint,
+            crate::diagnostic::RejectionSource::InternetSettings("ProxyServer".to_owned()),
+            "http=[bad",
+        )
+        .for_scheme(Some(crate::Scheme::Http));
+        let settings = crate::ProxySettings {
+            manual: Some(crate::ManualProxy::new(
+                std::collections::HashMap::new(),
+                crate::BypassRules::new(),
+            )),
+            ..crate::ProxySettings::default()
+        };
+        let record = crate::SourceRecord::new(ProxyConfigSource::Caller, settings)
+            .with_rejected(vec![dropped]);
+        let mut beside_discovery = record.clone();
+        beside_discovery.settings.auto_detect = true;
+        let config = ProxyConfig::from_records(vec![beside_discovery]);
+        let error = resolve_static(static_proxy(&config).unwrap(), &target()).unwrap_err();
+        assert!(
+            matches!(error, Error::ProxyEntryUnusable { .. }),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn a_reset_inside_thirty_seconds_waits_out_the_rest() {
         let start = Instant::now();
@@ -1034,8 +954,6 @@ mod tests {
         );
     }
 
-    // Flushes the machine-wide autoproxy cache for every process on this machine, so it is
-    // ignored by default. The second call must not reach the service.
     #[test]
     #[ignore = "flushes the machine-wide WinHTTP autoproxy cache"]
     fn a_real_reset_is_accepted_and_a_second_one_waits() {
@@ -1050,36 +968,12 @@ mod tests {
         }
     }
 
-    // The variant distinguishes WPAD followed by a URL from a URL-only source.
-    #[test]
-    fn every_pac_source_debug_names_itself_and_keeps_its_url() {
-        let url = Url::parse("https://wpad.corp/proxy.pac").unwrap();
-        for (source, expected) in [
-            (WinHttpPacSource::AutoDetect, "AutoDetect"),
-            (
-                WinHttpPacSource::Url(url.clone()),
-                "Url(https://wpad.corp/proxy.pac)",
-            ),
-            (
-                WinHttpPacSource::AutoDetectThenUrl(url.clone()),
-                "AutoDetectThenUrl(https://wpad.corp/proxy.pac)",
-            ),
-        ] {
-            assert_eq!(format!("{source:?}"), expected);
-        }
-    }
-
-    // [`INFINITE`] is never a legitimate answer for the resolution wait: saturating onto
-    // its bit pattern would drop the budget `with_timeout` accepted and leave the call
-    // blocked until WinHTTP's own timeouts fire instead, so `Error::PacTimeout` could
-    // never come from `resolve_raw`.
     #[test]
     fn an_overlong_timeout_is_clamped_below_infinite() {
         use windows::Win32::System::Threading::INFINITE;
 
         for timeout in [
             Duration::MAX,
-            // Fits `u32` but lands exactly on `INFINITE`'s own bit pattern.
             Duration::from_millis(u64::from(u32::MAX)),
             Duration::from_millis(u64::from(u32::MAX) + 1),
         ] {
@@ -1089,66 +983,44 @@ mod tests {
         }
     }
 
-    // The clamp must not disturb the budgets anyone configures, including the
-    // default this module ships.
     #[test]
     fn an_ordinary_timeout_converts_to_milliseconds() {
-        assert_eq!(wait_millis(DEFAULT_WINHTTP_PAC_TIMEOUT), 5_000);
         assert_eq!(wait_millis(Duration::from_millis(250)), 250);
-        assert_eq!(wait_millis(Duration::ZERO), 0);
+        assert_eq!(wait_millis(Duration::from_micros(500)), 1);
+        assert_eq!(wait_millis(Duration::from_nanos(1)), 1);
     }
 
-    // The other end of the same budget. `WinHttpSetTimeouts` reads 0 as "wait infinitely",
-    // so truncating a sub-millisecond budget to 0 would hand the session the one meaning
-    // `with_timeout` refuses to let a caller ask for, and would leave it there for every
-    // later resolution, since the session's timeouts are set once.
     #[test]
     fn a_sub_millisecond_budget_never_reaches_winhttp_as_infinite() {
         assert_eq!(session_timeout_millis(Duration::from_micros(500)), 1);
         assert_eq!(session_timeout_millis(Duration::from_nanos(1)), 1);
     }
 
-    // The floor must not disturb the budgets anyone configures, and the other end
-    // must saturate rather than wrap into the negative range the API rejects outright.
     #[test]
     fn an_ordinary_budget_reaches_winhttp_unchanged() {
-        assert_eq!(
-            session_timeout_millis(DEFAULT_WINHTTP_PAC_TIMEOUT),
-            5_000_i32
-        );
         assert_eq!(session_timeout_millis(Duration::from_millis(250)), 250_i32);
         assert_eq!(session_timeout_millis(Duration::MAX), i32::MAX);
     }
 
     #[test]
-    fn sources_come_from_the_auto_config_modes_only() {
+    fn sources_come_from_auto_config_only() {
+        use crate::SourceRecord;
+        const SOURCE: ProxyConfigSource = ProxyConfigSource::Caller;
         let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
+        let fetched = SourceRecord::pac(SOURCE, url.clone());
         assert_eq!(
-            WinHttpPacSource::from_mode(&ProxyMode::pac(url.clone())),
+            WinHttpPacSource::from_effective(fetched.effective()),
             Some(WinHttpPacSource::Url(url))
         );
         assert_eq!(
-            WinHttpPacSource::from_mode(&ProxyMode::WpadAutoDetect),
+            WinHttpPacSource::from_effective(Effective::AutoDetect),
             Some(WinHttpPacSource::AutoDetect)
         );
-        assert_eq!(WinHttpPacSource::from_mode(&ProxyMode::Direct), None);
-        assert_eq!(
-            WinHttpPacSource::from_mode(&ProxyMode::pac_inline("body".to_owned())),
-            None
-        );
-        // The fifth variant. `resolve_config` is not what it protects: that one returns
-        // `Direct | Manual` to `resolve()` before reaching here, so the engine's own path
-        // is safe whatever this answers. What it protects is the published contract: this
-        // is a `pub fn`, and a caller that derives a source itself and hands it to
-        // `resolve` would take a `Manual` machine to WPAD discovery, and this assertion is
-        // the only thing in the tree that would say so.
-        assert_eq!(
-            WinHttpPacSource::from_mode(&ProxyMode::manual(
-                std::collections::HashMap::new(),
-                crate::BypassRules::new()
-            )),
-            None
-        );
+        assert_eq!(WinHttpPacSource::from_effective(Effective::Direct), None);
+        let inline = SourceRecord::pac_inline(SOURCE, "body".to_owned());
+        assert_eq!(WinHttpPacSource::from_effective(inline.effective()), None);
+        let manual = SourceRecord::manual(SOURCE, manual());
+        assert_eq!(WinHttpPacSource::from_effective(manual.effective()), None);
     }
 
     #[test]
@@ -1173,8 +1045,6 @@ mod tests {
         );
     }
 
-    // The degrade-to-`Direct` answer is spelled per request, not per status code: a
-    // configured PAC URL that failed must not be reported as "there is no proxy".
     #[test]
     fn only_a_request_that_asked_for_auto_detect_can_report_a_wpad_miss() {
         let url = Url::parse("http://wpad.corp/proxy.pac").unwrap();
@@ -1191,22 +1061,16 @@ mod tests {
             WinHttpPacSource::Url(url).flags(),
             ERROR_WINHTTP_AUTODETECTION_FAILED
         ));
-        // Every other status stays whatever it already was, auto-detect or not.
         assert!(!is_wpad_miss(
             WINHTTP_AUTOPROXY_AUTO_DETECT,
             ERROR_SUCCESS.0
         ));
     }
 
-    // What `WinHttpGetProxyForUrlEx` is handed. The two WebSocket rows are the
-    // scheme WinHTTP will not take; the rest are there so the map cannot grow past them:
-    // `wsx` in particular, which shares the prefix and is an unrelated scheme.
     #[test]
     fn a_websocket_destination_reaches_winhttp_as_the_scheme_it_understands() {
         let cases = [
-            // Path and query survive `ws`, as they do `http`.
             ("ws://chat.corp/room?id=1#f", "http://chat.corp/room?id=1"),
-            // And are stripped from `wss`, as they are from `https`.
             ("wss://chat.corp/room?id=1", "https://chat.corp/"),
             ("http://alice:pw@a.corp/x?q=1#f", "http://a.corp/x?q=1"),
             ("https://a.corp/x?q=1", "https://a.corp/"),
@@ -1227,7 +1091,6 @@ mod tests {
             parse_proxy_host("10.0.0.1"),
             Some(Host::Ipv4("10.0.0.1".parse().unwrap()))
         );
-        // Bare and bracketed IPv6 both arrive in practice.
         assert_eq!(
             parse_proxy_host("::1"),
             Some(Host::Ipv6("::1".parse().unwrap()))
@@ -1239,8 +1102,6 @@ mod tests {
         assert_eq!(parse_proxy_host(""), None);
     }
 
-    // A port of zero connects nowhere. WinHTTP fills the port itself on a live run, so
-    // only a hand-built entry reaches this guard.
     #[test]
     fn a_proxy_entry_without_a_port_takes_its_scheme_default() {
         use windows::core::PWSTR;
@@ -1249,8 +1110,6 @@ mod tests {
             (WINHTTP_INTERNET_SCHEME_HTTP, ProxyScheme::Http, 0u16, 80u16),
             (WINHTTP_INTERNET_SCHEME_HTTPS, ProxyScheme::Https, 0, 443),
             (WINHTTP_INTERNET_SCHEME_SOCKS, ProxyScheme::Socks4, 0, 1080),
-            // A port WinHTTP did fill in passes through untouched, so the guard cannot be
-            // a rule that rewrites every entry.
             (WINHTTP_INTERNET_SCHEME_HTTP, ProxyScheme::Http, 8080, 8080),
         ] {
             let mut host = wide("proxy.corp");
@@ -1261,21 +1120,19 @@ mod tests {
                 pwszProxy: PWSTR(host.as_mut_ptr()),
                 ProxyPort: port,
             };
-            // SAFETY: `host` is a NUL terminated UTF-16 buffer that outlives the call and
-            // is not aliased while it runs.
+            // SAFETY: `host` is a valid NUL-terminated UTF-16 buffer outliving the call.
             let step = unsafe { entry_to_step(&entry) };
             assert_eq!(
                 step,
-                Some(ProxyStep::from_endpoint(
+                Some(ProxyStep::Proxy(
                     ProxyEndpoint::new(Host::Domain("proxy.corp".to_owned()), expected)
-                        .with_scheme_hint(scheme)
+                        .with_scheme(scheme)
                 )),
                 "{native:?} port {port}"
             );
         }
     }
 
-    // One proxy candidate, built the way WinHTTP would have filled it in.
     fn proxy_entry(
         scheme: WINHTTP_INTERNET_SCHEME,
         host: &mut [u16],
@@ -1290,12 +1147,6 @@ mod tests {
         }
     }
 
-    // Drive the real [`ProxyResult::to_steps`] over an array the test owns.
-    //
-    // `ProxyResult`'s `Drop` hands its array to `WinHttpFreeProxyResult`, but this array is
-    // stack-owned, so the wrapper must not run it. Exercise the wrapper because the last
-    // test supplies a mismatched count and pointer. Do not replace it with a conversion
-    // core over an entry slice: a slice cannot represent that mismatch.
     fn steps_of(
         count: u32,
         entries: *mut WINHTTP_PROXY_RESULT_ENTRY,
@@ -1308,13 +1159,11 @@ mod tests {
     }
 
     fn endpoint_step(host: &str, port: u16, scheme: ProxyScheme) -> ProxyStep {
-        ProxyStep::from_endpoint(
-            ProxyEndpoint::new(Host::Domain(host.to_owned()), port).with_scheme_hint(scheme),
+        ProxyStep::Proxy(
+            ProxyEndpoint::new(Host::Domain(host.to_owned()), port).with_scheme(scheme),
         )
     }
 
-    // A null `pwszProxy` must not be dereferenced. Mixed candidates test that unusable
-    // entries are skipped while usable fallback order survives.
     #[test]
     fn a_mixed_chain_keeps_the_usable_candidates_in_order() {
         use windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME_FTP;
@@ -1331,9 +1180,7 @@ mod tests {
                 ..proxy_entry(WINHTTP_INTERNET_SCHEME_HTTP, &mut good, 8080)
             },
             proxy_entry(WINHTTP_INTERNET_SCHEME_HTTP, &mut malformed, 8080),
-            // The candidate already in the chain, named a second time.
             proxy_entry(WINHTTP_INTERNET_SCHEME_HTTP, &mut good, 3128),
-            // `DIRECT`, which every other field of the entry is silent about.
             WINHTTP_PROXY_RESULT_ENTRY {
                 fProxy: false.into(),
                 ..proxy_entry(WINHTTP_INTERNET_SCHEME_HTTP, &mut good, 0)
@@ -1343,7 +1190,7 @@ mod tests {
 
         let count = entries.len() as u32;
         assert_eq!(
-            steps_of(count, entries.as_mut_ptr()).expect("three candidates were usable"),
+            steps_of(count, entries.as_mut_ptr()).expect("the candidates were usable"),
             vec![
                 endpoint_step("proxy.corp", 3128, ProxyScheme::Http),
                 ProxyStep::Direct,
@@ -1375,11 +1222,6 @@ mod tests {
         assert!(!steps.contains(&ProxyStep::Direct));
     }
 
-    // The all-junk chain, which is the one shape that must not fail open: a managed PAC
-    // whose every candidate this reader refuses is a machine with no answer, not a machine
-    // allowed to connect straight out. The portable parser holds the same rule over its own
-    // input, and holds nothing about this reader: the two share a `FindProxyForURL` and no
-    // code.
     #[test]
     fn a_chain_with_nothing_usable_in_it_is_an_error_rather_than_a_direct_connection() {
         use windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME_FTP;
@@ -1394,17 +1236,140 @@ mod tests {
         let count = entries.len() as u32;
         let error = steps_of(count, entries.as_mut_ptr()).unwrap_err();
         assert!(matches!(error, Error::PacInvalidResult { .. }), "{error:?}");
-        // Candidates arrived and were refused, which is not the event a script returning
-        // nothing at all would be. The number is the only place the message says which.
         assert!(error.to_string().contains('2'), "{error}");
     }
 
-    // An entry count without an array must return an error before reserving from the
-    // untrusted count, which could abort allocation.
     #[test]
     fn an_entry_count_with_no_array_behind_it_is_not_believed() {
         let error = steps_of(u32::MAX, ptr::null_mut()).unwrap_err();
         assert!(matches!(error, Error::PacInvalidResult { .. }), "{error:?}");
+    }
+
+    fn pending_call() -> (Arc<Pending>, usize) {
+        let pending = Arc::new(
+            Pending::new(
+                &Url::parse("http://example.com/").unwrap(),
+                &WinHttpPacSource::Url(Url::parse("http://wpad.corp/proxy.pac").unwrap()),
+            )
+            .unwrap(),
+        );
+        let context = register(&pending);
+        (pending, context)
+    }
+
+    fn request_error(context: usize, code: u32, info_len: u32) {
+        let mut result = WINHTTP_ASYNC_RESULT {
+            dwResult: 0,
+            dwError: code,
+        };
+        // SAFETY: `result` is a live `WINHTTP_ASYNC_RESULT`, and no `info_len` passed here
+        // is longer than it.
+        unsafe {
+            status_callback(
+                ptr::null_mut(),
+                context,
+                WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+                (&raw mut result).cast(),
+                info_len,
+            );
+        }
+    }
+
+    const ASYNC_RESULT_LEN: u32 = size_of::<WINHTTP_ASYNC_RESULT>() as u32;
+
+    #[test]
+    fn a_terminal_callback_delivered_twice_finishes_the_call_once() {
+        let (pending, context) = pending_call();
+        assert_eq!(Arc::strong_count(&pending), 2);
+
+        request_error(
+            context,
+            ERROR_WINHTTP_AUTODETECTION_FAILED,
+            ASYNC_RESULT_LEN,
+        );
+        assert_eq!(
+            pending.status.load(Ordering::Acquire),
+            ERROR_WINHTTP_AUTODETECTION_FAILED
+        );
+        assert_eq!(Arc::strong_count(&pending), 1);
+
+        // SAFETY: `GETPROXYFORURL_COMPLETE` reads no information.
+        unsafe {
+            status_callback(
+                ptr::null_mut(),
+                context,
+                WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE,
+                ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(
+            pending.status.load(Ordering::Acquire),
+            ERROR_WINHTTP_AUTODETECTION_FAILED
+        );
+        assert_eq!(Arc::strong_count(&pending), 1);
+    }
+
+    #[test]
+    fn a_status_that_ends_nothing_leaves_the_call_in_flight() {
+        use windows::Win32::Networking::WinHttp::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+
+        let (pending, context) = pending_call();
+        // SAFETY: the callback reads no information for this status.
+        unsafe {
+            status_callback(
+                ptr::null_mut(),
+                context,
+                WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+                ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(Arc::strong_count(&pending), 2);
+        request_error(0, ERROR_WINHTTP_AUTODETECTION_FAILED, ASYNC_RESULT_LEN);
+        assert_eq!(Arc::strong_count(&pending), 2);
+        assert_eq!(pending.status.load(Ordering::Acquire), ERROR_SUCCESS.0);
+
+        assert!(take(context).is_some());
+    }
+
+    #[test]
+    fn an_error_callback_with_too_little_behind_it_is_a_failure_and_not_a_read() {
+        for info_len in [0, ASYNC_RESULT_LEN - 1] {
+            let (pending, context) = pending_call();
+            request_error(context, ERROR_WINHTTP_AUTODETECTION_FAILED, info_len);
+            assert_eq!(
+                pending.status.load(Ordering::Acquire),
+                ERROR_WINHTTP_INTERNAL_ERROR,
+                "{info_len}"
+            );
+        }
+        assert_eq!(
+            // SAFETY: `async_error` reads nothing through a null pointer.
+            unsafe { async_error(ptr::null(), ASYNC_RESULT_LEN) },
+            ERROR_WINHTTP_INTERNAL_ERROR
+        );
+    }
+
+    #[test]
+    fn a_call_owns_the_strings_winhttp_was_pointed_at() {
+        let (pending, context) = pending_call();
+        let config_url = pending._config_url.as_ref().expect("a URL source");
+        assert_eq!(pending.options.lpszAutoConfigUrl.0, config_url.as_ptr());
+        assert_eq!(*config_url, wide("http://wpad.corp/proxy.pac"));
+        assert_eq!(pending.url, wide("http://example.com/"));
+
+        let options = &raw const pending.options;
+        drop(pending);
+        let held = take(context).expect("the call is still in flight");
+        assert_eq!(&raw const held.options, options);
+
+        let auto = Pending::new(
+            &Url::parse("http://example.com/").unwrap(),
+            &WinHttpPacSource::AutoDetect,
+        )
+        .unwrap();
+        assert!(auto.options.lpszAutoConfigUrl.is_null());
     }
 
     #[test]
@@ -1413,9 +1378,6 @@ mod tests {
         assert!(matches!(error, Error::PacTimeout { .. }), "{error:?}");
     }
 
-    // No caller passes a `context` like this one, but the masking must not depend on that
-    // staying true, because `PacEvaluation` documents it as a property of the variant
-    // rather than of who happens to build it.
     #[test]
     fn a_script_error_masks_its_context_even_when_that_context_carries_credentials() {
         let error = winhttp_error(
@@ -1425,9 +1387,6 @@ mod tests {
         assert!(matches!(error, Error::PacEvaluation { .. }), "{error:?}");
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
-        // The password is the secret; the user name stays, as it does in `ProxyAuth`'s
-        // own `Debug`.
-        assert!(rendered.contains("alice:"), "{rendered}");
-        assert!(rendered.contains("wpad.corp"), "{rendered}");
+        assert!(rendered.contains("http://***@wpad.corp"), "{rendered}");
     }
 }

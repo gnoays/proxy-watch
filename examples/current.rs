@@ -14,9 +14,9 @@ use proxy_watch::read;
 fn main() -> Result<(), proxy_watch::Error> {
     let config = read()?;
 
-    println!("effective: {:?}", config.effective);
-    for (source, mode) in &config.sources {
-        println!("  {source:?} -> {mode:?}");
+    println!("effective: {:?}", config.effective());
+    for record in &config.sources {
+        println!("  {:?} -> {:?}", record.source, record.settings);
     }
 
     Ok(())

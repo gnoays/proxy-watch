@@ -5,7 +5,7 @@
 //! tools; the library is the product. Run this when you want to *see* what the crate
 //! sees while you flip Settings / `gsettings` / the registry.
 //!
-//! Each stream item prints effective mode, every source, any rejected values, fallbacks,
+//! Each stream item prints effective mode, every source, any rejected values, unreadable,
 //! and health (live / degraded / frozen). The first item is the subscription snapshot;
 //! later ones arrive on a real config or route-liveness change (200 ms debounce by
 //! default). Ctrl+C to stop.
@@ -33,11 +33,9 @@ fn main() -> Result<(), proxy_watch::Error> {
                 n += 1;
                 eprintln!("--- #{n} error ---");
                 eprintln!("error: {error}");
-                // Last good state at delivery; recovery is not promised as the next item.
                 print_health(&state.health);
                 println!();
             }
-            // `WatchEvent` is `#[non_exhaustive]`: a future variant lands here.
             _ => {}
         }
     }
@@ -54,22 +52,20 @@ fn print_snapshot(n: u64, state: &WatchState) {
 }
 
 fn print_config(config: &ProxyConfig) {
-    println!("effective: {:?}", config.effective);
+    println!("effective: {:?}", config.effective());
     if config.sources.is_empty() {
         println!("sources:   (none)");
     } else {
         println!("sources:");
-        for (source, mode) in &config.sources {
-            println!("  {source:?} -> {mode:?}");
-            if let Some(rejected) = mode.rejected().filter(|r| !r.is_empty()) {
-                for drop in rejected {
-                    println!("    rejected: {drop:?}");
-                }
+        for record in &config.sources {
+            println!("  {:?} -> {:?}", record.source, record.settings);
+            for drop in record.rejected() {
+                println!("    rejected: {drop:?}");
             }
         }
     }
-    if !config.fallbacks.is_empty() {
-        println!("fallbacks: {:?}", config.fallbacks);
+    if !config.unreadable.is_empty() {
+        println!("unreadable: {:?}", config.unreadable);
     }
 }
 

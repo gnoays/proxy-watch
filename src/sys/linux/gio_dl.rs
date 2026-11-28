@@ -1,32 +1,14 @@
-//! GLib, GObject and GIO, opened at run time by soname.
-//!
-//! Nothing here links against GLib: the three libraries are opened with `dlopen` on first
-//! use, and a machine without them (or with a GLib older than 2.44, which lacks
-//! `g_settings_schema_list_children`) has no GNOME store rather than a process that fails
-//! to start. [`gio`] answers `None` there, and every caller treats that exactly like an
-//! uninstalled `org.gnome.system.proxy` schema.
-//!
-//! The table holds only the calls this crate makes. Each declaration matches its header
-//! under GLib's `glib/`, `gobject/` or `gio/`; a wrong one is undefined
-//! behaviour at run time, not a compile error, so a new entry is checked against the header
-//! before it is added. Ownership follows the `(transfer …)` annotations on docs.gtk.org,
-//! and each wrapper's `Drop` releases exactly what its constructor received.
-//!
-//! A table that loads completely never closes its libraries: GLib is not `dlclose`-safe (it
-//! registers types, thread locals and `atexit` handlers), so each handle is leaked once
-//! every symbol has resolved. A load that fails closes what it opened.
-
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::mem;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
 type Ptr = *mut c_void;
 type Gboolean = c_int;
 
-// `{ GQuark domain; gint code; gchar *message; }`: `glib/gerror.h`.
 #[repr(C)]
 struct GError {
     domain: u32,
@@ -34,13 +16,9 @@ struct GError {
     message: *mut c_char,
 }
 
-// `G_BUS_TYPE_SESSION` in `GBusType` (`gio/gioenums.h`).
 const G_BUS_TYPE_SESSION: c_int = 2;
-// `G_DBUS_CALL_FLAGS_NONE`.
 const G_DBUS_CALL_FLAGS_NONE: c_int = 0;
 
-// The sonames. The unversioned `libgio-2.0.so` is a development symlink and is absent from
-// a runtime-only machine.
 const LIBRARIES: Libraries = Libraries {
     glib: "libglib-2.0.so.0",
     gobject: "libgobject-2.0.so.0",
@@ -53,8 +31,6 @@ struct Libraries {
     gio: &'static str,
 }
 
-// Why GLib could not be loaded: the library that failed and, when the library opened, the
-// symbol it lacked.
 pub(crate) struct LoadError {
     library: &'static str,
     symbol: Option<&'static str>,
@@ -72,26 +48,25 @@ impl std::fmt::Display for LoadError {
 
 macro_rules! symbols {
     ($($lib:ident . $name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
-        // Every GLib entry point this crate calls, resolved once.
         pub(crate) struct Gio {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
         }
 
         impl Gio {
             fn load(names: &Libraries) -> Result<Self, LoadError> {
-                let glib = open(names.glib)?;
-                let gobject = open(names.gobject)?;
-                let gio = open(names.gio)?;
+                let glib = mem::ManuallyDrop::new(open(names.glib)?);
+                let gobject = mem::ManuallyDrop::new(open(names.gobject)?);
+                let gio = mem::ManuallyDrop::new(open(names.gio)?);
                 let table = Self {
                     $($name: {
-                        // `$lib` names a local of this body, which macro hygiene hides
-                        // from the caller's tokens; the name picks it instead.
-                        let library = match stringify!($lib) {
+                        let library: &Library = match stringify!($lib) {
                             "glib" => &glib,
                             "gobject" => &gobject,
                             _ => &gio,
                         };
-                        // SAFETY: the declared type matches the GLib header for this name.
+                        // SAFETY: the declared type matches the GLib header for this name,
+                        // and the libraries are `ManuallyDrop` and never closed, so the
+                        // pointer stays valid for the process.
                         let symbol = unsafe {
                             library.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
                                 concat!(stringify!($name), "\0").as_bytes(),
@@ -105,9 +80,6 @@ macro_rules! symbols {
                         *symbol
                     },)*
                 };
-                mem::forget(glib);
-                mem::forget(gobject);
-                mem::forget(gio);
                 Ok(table)
             }
         }
@@ -134,9 +106,13 @@ symbols! {
     glib.g_main_context_iteration: fn(Ptr, Gboolean) -> Gboolean;
     glib.g_main_context_wakeup: fn(Ptr);
     gobject.g_object_unref: fn(Ptr);
+    gobject.g_type_name_from_instance: fn(Ptr) -> *const c_char;
+    gobject.g_object_weak_ref: fn(Ptr, Option<unsafe extern "C" fn(Ptr, Ptr)>, Ptr);
+    gobject.g_signal_handler_disconnect: fn(Ptr, c_ulong);
     gobject.g_signal_connect_data:
         fn(Ptr, *const c_char, Option<unsafe extern "C" fn()>, Ptr,
            Option<unsafe extern "C" fn(Ptr, Ptr)>, c_int) -> c_ulong;
+    gio.g_settings_backend_get_default: fn() -> Ptr;
     gio.g_settings_schema_source_get_default: fn() -> Ptr;
     gio.g_settings_schema_source_lookup: fn(Ptr, *const c_char, Gboolean) -> Ptr;
     gio.g_settings_schema_unref: fn(Ptr);
@@ -161,8 +137,8 @@ symbols! {
 }
 
 fn open(name: &'static str) -> Result<Library, LoadError> {
-    // SAFETY: GLib's constructors are safe to run on load; it is loaded into processes that
-    // never call it all the time (every GTK plugin host does).
+    // SAFETY: GLib's constructors are safe to run on load; it is routinely loaded into
+    // processes that do not call it (every GTK plugin host).
     unsafe { Library::open(Some(name), RTLD_NOW | RTLD_LOCAL) }.map_err(|error| LoadError {
         library: name,
         symbol: None,
@@ -170,7 +146,6 @@ fn open(name: &'static str) -> Result<Library, LoadError> {
     })
 }
 
-// The loaded table, or `None` when GLib is absent or too old. Loaded once per process.
 pub(crate) fn gio() -> Option<&'static Gio> {
     static GIO: OnceLock<Option<Gio>> = OnceLock::new();
     GIO.get_or_init(|| match Gio::load(&LIBRARIES) {
@@ -184,14 +159,33 @@ pub(crate) fn gio() -> Option<&'static Gio> {
     .as_ref()
 }
 
-// A key or schema name as a C string. Every name this crate passes is built from its own
-// constants or from names GLib returned, none of which holds an interior NUL.
+impl Gio {
+    pub(crate) fn settle_default_backend(&self) {
+        static SETTLED: std::sync::Once = std::sync::Once::new();
+        // SAFETY: no arguments; `(transfer full)`, and the reference is never released.
+        SETTLED.call_once(|| unsafe {
+            let _ = (self.g_settings_backend_get_default)();
+        });
+    }
+
+    pub(crate) fn default_backend_is_dconf(&self) -> bool {
+        self.settle_default_backend();
+        // SAFETY: `(transfer full)`, a live `GObject` released below. The name is a static
+        // string GObject owns.
+        unsafe {
+            let backend = (self.g_settings_backend_get_default)();
+            let name = (self.g_type_name_from_instance)(backend);
+            let is_dconf = !name.is_null() && CStr::from_ptr(name) == c"DConfSettingsBackend";
+            (self.g_object_unref)(backend);
+            is_dconf
+        }
+    }
+}
+
 fn c(name: &str) -> CString {
     CString::new(name).expect("GSettings names contain no NUL")
 }
 
-// Copy a NUL-terminated `gchar**` into owned strings and free it with `g_strfreev`.
-//
 // SAFETY: `array` is a `(transfer full)` string array from GLib, or null.
 unsafe fn take_strv(g: &Gio, array: *mut *mut c_char) -> Vec<String> {
     let mut out = Vec::new();
@@ -210,8 +204,6 @@ unsafe fn take_strv(g: &Gio, array: *mut *mut c_char) -> Vec<String> {
     out
 }
 
-// Take a set `GError*`'s message and free it.
-//
 // SAFETY: `error` is a non-null `GError*` this crate owns.
 unsafe fn take_error(g: &Gio, error: *mut GError) -> String {
     // SAFETY: per the caller; `message` is a C string or null.
@@ -227,8 +219,6 @@ unsafe fn take_error(g: &Gio, error: *mut GError) -> String {
     }
 }
 
-// The default `GSettingsSchemaSource`. `g_settings_schema_source_get_default` is
-// `(transfer none)`, so nothing is released.
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaSource {
     g: &'static Gio,
@@ -236,14 +226,12 @@ pub(crate) struct SchemaSource {
 }
 
 impl SchemaSource {
-    // `None` when no schema is installed on this machine at all.
     pub(crate) fn default(g: &'static Gio) -> Option<Self> {
         // SAFETY: no arguments; the result is borrowed from GLib for the process lifetime.
         let ptr = NonNull::new(unsafe { (g.g_settings_schema_source_get_default)() })?;
         Some(Self { g, ptr })
     }
 
-    // Look `id` up, recursing into parent sources.
     pub(crate) fn lookup(&self, id: &str) -> Option<Schema> {
         let c_id = c(id);
         // SAFETY: `ptr` is a live source; the result is `(transfer full)` or null.
@@ -262,7 +250,6 @@ impl SchemaSource {
     }
 }
 
-// A `GSettingsSchema`, released with `g_settings_schema_unref`.
 pub(crate) struct Schema {
     g: &'static Gio,
     ptr: NonNull<c_void>,
@@ -270,9 +257,6 @@ pub(crate) struct Schema {
 }
 
 impl Schema {
-    // The `GSettings` object for this schema. It is only reachable from a schema that
-    // [`SchemaSource::lookup`] found: `g_settings_new` aborts the process on a schema that
-    // is not installed.
     pub(crate) fn settings(&self) -> Settings {
         let id = c(&self.id);
         // SAFETY: C string naming an installed schema; `(transfer full)`.
@@ -280,6 +264,7 @@ impl Schema {
         Settings {
             g: self.g,
             ptr: NonNull::new(ptr).expect("g_settings_new returns an object"),
+            handlers: Vec::new(),
         }
     }
 
@@ -299,12 +284,10 @@ impl Schema {
         unsafe { (self.g.g_settings_schema_has_key)(self.ptr.as_ptr(), key.as_ptr()) != 0 }
     }
 
-    // The compiled default of `key`. The key must exist ([`Self::has_key`]):
-    // `g_settings_schema_get_key` on an unknown name is a programmer error in GLib.
     pub(crate) fn key_default_value(&self, key: &str) -> Variant {
         let key = c(key);
         // SAFETY: live schema; the key is `(transfer full)` and released here, the value is
-        // `(transfer full)` and never null for an existing key.
+        // `(transfer full)` and not null for an existing key.
         unsafe {
             let schema_key = (self.g.g_settings_schema_get_key)(self.ptr.as_ptr(), key.as_ptr());
             let value = (self.g.g_settings_schema_key_get_default_value)(schema_key);
@@ -321,15 +304,13 @@ impl Drop for Schema {
     }
 }
 
-// A `GSettings` object, released with `g_object_unref`. Not `Send`: it is bound to the
-// thread-default `GMainContext` it was created under.
 pub(crate) struct Settings {
     g: &'static Gio,
     ptr: NonNull<c_void>,
+    handlers: Vec<c_ulong>,
 }
 
 impl Settings {
-    // The child `name`, which the schema offers ([`Schema::list_children`]).
     pub(crate) fn child(&self, name: &str) -> Self {
         let name = c(name);
         // SAFETY: live object; `(transfer full)`.
@@ -337,14 +318,19 @@ impl Settings {
         Self {
             g: self.g,
             ptr: NonNull::new(ptr).expect("g_settings_get_child returns an object"),
+            handlers: Vec::new(),
         }
     }
 
     pub(crate) fn string(&self, key: &str) -> String {
         let key = c(key);
-        // SAFETY: live object, existing `s` key; the string is `(transfer full)`.
+        // SAFETY: live object and existing key; the string is `(transfer full)`, or null
+        // when the key is not string-typed, which is checked before it is read.
         unsafe {
             let raw = (self.g.g_settings_get_string)(self.ptr.as_ptr(), key.as_ptr());
+            if raw.is_null() {
+                return String::new();
+            }
             let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
             (self.g.g_free)(raw.cast());
             text
@@ -402,14 +388,18 @@ impl Settings {
         unsafe { (self.g.g_settings_is_writable)(self.ptr.as_ptr(), key.as_ptr()) != 0 }
     }
 
-    // Run `f` on every emission of `signal`, a signal whose handler shape is
-    // `void (GSettings *, const gchar *key, gpointer)`: `changed` and `writable-changed`
-    // both are. `writable-change-event` is not: it returns `gboolean`, and connecting this
-    // trampoline to it is undefined behaviour.
-    //
-    // The closure lives until GLib releases it, which it does when the handler is
-    // disconnected, at the latest when this object is finalized.
-    pub(crate) fn connect<F: Fn() + 'static>(&self, signal: &CStr, f: F) {
+    pub(crate) fn count_finalization(&self, finalized: &Arc<AtomicUsize>) {
+        unsafe extern "C" fn notify(data: Ptr, _object: Ptr) {
+            // SAFETY: `data` is the `Box` below; GLib calls a weak notify exactly once.
+            let finalized = unsafe { Box::from_raw(data.cast::<Arc<AtomicUsize>>()) };
+            finalized.fetch_add(1, Ordering::SeqCst);
+        }
+        let data = Box::into_raw(Box::new(Arc::clone(finalized))).cast::<c_void>();
+        // SAFETY: live object; ownership of `data` passes to the notify.
+        unsafe { (self.g.g_object_weak_ref)(self.ptr.as_ptr(), Some(notify), data) }
+    }
+
+    pub(crate) fn connect<F: Fn() + 'static>(&mut self, signal: &CStr, f: F) {
         unsafe extern "C" fn trampoline<F: Fn()>(_: Ptr, _: *const c_char, data: Ptr) {
             // SAFETY: `data` is the `Box<F>` below, alive until `release` runs.
             unsafe { (*data.cast::<F>())() }
@@ -427,7 +417,7 @@ impl Settings {
             )
         };
         // SAFETY: live object and C string; ownership of `data` passes to GLib.
-        unsafe {
+        let id = unsafe {
             (self.g.g_signal_connect_data)(
                 self.ptr.as_ptr(),
                 signal.as_ptr(),
@@ -435,19 +425,29 @@ impl Settings {
                 data,
                 Some(release::<F>),
                 0,
-            );
+            )
+        };
+        if id != 0 {
+            self.handlers.push(id);
+        } else {
+            // SAFETY: GLib returns 0 without taking `data` or calling `release`, so `data`
+            // is still the unique `Box<F>` made above.
+            drop(unsafe { Box::from_raw(data.cast::<F>()) });
         }
     }
 }
 
 impl Drop for Settings {
     fn drop(&mut self) {
+        for id in self.handlers.drain(..) {
+            // SAFETY: live object; `id` is a handler connected to it and not yet removed.
+            unsafe { (self.g.g_signal_handler_disconnect)(self.ptr.as_ptr(), id) }
+        }
         // SAFETY: the reference this value owns.
         unsafe { (self.g.g_object_unref)(self.ptr.as_ptr()) }
     }
 }
 
-// A `GVariant` this crate holds a full (non-floating) reference to.
 pub(crate) struct Variant {
     g: &'static Gio,
     ptr: NonNull<c_void>,
@@ -464,7 +464,6 @@ impl Variant {
         NonNull::new(ptr).map(|ptr| Self { g, ptr })
     }
 
-    // `(s)`: a one-element tuple holding `text`.
     pub(crate) fn string_tuple(g: &'static Gio, text: &str) -> Self {
         let text = CString::new(text).expect("a probe URI contains no NUL");
         // SAFETY: the string is floating and the tuple sinks it; the tuple is floating and
@@ -477,7 +476,6 @@ impl Variant {
         }
     }
 
-    // The `index`th child of a container.
     pub(crate) fn child(&self, index: usize) -> Self {
         // SAFETY: live container with at least `index + 1` children; `(transfer full)`.
         unsafe {
@@ -489,7 +487,6 @@ impl Variant {
         }
     }
 
-    // The strings of an `as` value.
     pub(crate) fn strv(&self) -> Vec<String> {
         let mut length = 0usize;
         // SAFETY: an `as` value. The array is `(transfer container)`: it is freed here with
@@ -504,7 +501,6 @@ impl Variant {
         }
     }
 
-    // `g_variant_equal`. Both values have the same type (they come from one key).
     pub(crate) fn equals(&self, other: &Self) -> bool {
         // SAFETY: two live values.
         unsafe { (self.g.g_variant_equal)(self.ptr.as_ptr(), other.ptr.as_ptr()) != 0 }
@@ -518,7 +514,6 @@ impl Drop for Variant {
     }
 }
 
-// A `GMainContext` of this crate's own.
 pub(crate) struct MainContext {
     g: &'static Gio,
     ptr: NonNull<c_void>,
@@ -540,8 +535,6 @@ impl MainContext {
         }
     }
 
-    // Make this the calling thread's default context. [`Self::pop_thread_default`] on the
-    // same thread undoes it, after every object created under it is dropped.
     pub(crate) fn push_thread_default(&self) {
         // SAFETY: live context.
         unsafe { (self.g.g_main_context_push_thread_default)(self.ptr.as_ptr()) }
@@ -552,10 +545,14 @@ impl MainContext {
         unsafe { (self.g.g_main_context_pop_thread_default)(self.ptr.as_ptr()) }
     }
 
-    // One blocking iteration.
     pub(crate) fn iteration(&self) {
         // SAFETY: live context, owned by this thread through `push_thread_default`.
         unsafe { (self.g.g_main_context_iteration)(self.ptr.as_ptr(), 1) };
+    }
+
+    pub(crate) fn drain(&self) {
+        // SAFETY: live context, owned by this thread through `push_thread_default`.
+        while unsafe { (self.g.g_main_context_iteration)(self.ptr.as_ptr(), 0) } != 0 {}
     }
 
     pub(crate) fn wakeup(&self) {
@@ -571,14 +568,12 @@ impl Drop for MainContext {
     }
 }
 
-// A `GDBusConnection` to the session bus.
 pub(crate) struct DBusConnection {
     g: &'static Gio,
     ptr: NonNull<c_void>,
 }
 
 impl DBusConnection {
-    // The session bus, or the `GError` message saying why it is unreachable.
     pub(crate) fn session(g: &'static Gio) -> Result<Self, String> {
         let mut error: *mut GError = ptr::null_mut();
         // SAFETY: no cancellable; the connection is `(transfer full)`, null exactly when
@@ -591,8 +586,6 @@ impl DBusConnection {
         }
     }
 
-    // A synchronous method call whose reply GLib checks against `reply_type` before it
-    // returns: a mismatch is an error here, never a value of the wrong shape.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_sync(
         &self,
@@ -662,8 +655,6 @@ mod tests {
         assert_eq!(error.symbol, None);
     }
 
-    // A library that opens but lacks the symbols: every GLib symbol is looked up in libc,
-    // which has none of them, so the first entry of the table is the one reported.
     #[test]
     fn a_library_without_the_symbols_is_a_load_error_naming_the_symbol() {
         let names = Libraries {
@@ -676,11 +667,9 @@ mod tests {
         assert_eq!(error.symbol, Some("g_free"));
     }
 
-    // Every symbol in the table must resolve against the installed GLib. A machine without
-    // GLib skips, except under `CI`, where a skip would pass without checking anything.
     #[test]
     fn every_symbol_resolves_against_the_installed_glib() {
-        if open(LIBRARIES.gio).is_err() {
+        if open(LIBRARIES.gio).map(mem::ManuallyDrop::new).is_err() {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "GLib is not installed on a CI runner"
@@ -691,5 +680,63 @@ mod tests {
         if let Err(error) = Gio::load(&LIBRARIES) {
             panic!("{error}");
         }
+    }
+
+    #[test]
+    fn dropping_settings_releases_its_closures_while_the_object_lives_on() {
+        let schema = gio()
+            .and_then(SchemaSource::default)
+            .and_then(|source| source.lookup("org.gnome.system.proxy"));
+        let Some(schema) = schema else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "org.gnome.system.proxy schema is not installed on a CI runner"
+            );
+            eprintln!("org.gnome.system.proxy is not installed; nothing to connect to");
+            return;
+        };
+        let mut settings = schema.settings();
+        let held = std::sync::Arc::new(());
+        let clone = std::sync::Arc::clone(&held);
+        settings.connect(c"changed", move || {
+            let _ = &clone;
+        });
+        let g = settings.g;
+        let Ok(gobject) = open(LIBRARIES.gobject).map(mem::ManuallyDrop::new) else {
+            panic!("GLib loaded above");
+        };
+        // SAFETY: `g_object_ref`'s C signature.
+        let object_ref =
+            unsafe { gobject.get::<unsafe extern "C" fn(Ptr) -> Ptr>(b"g_object_ref") }
+                .expect("GObject exports g_object_ref");
+        // SAFETY: live object; the extra reference is released below.
+        let ptr = unsafe { object_ref(settings.ptr.as_ptr()) };
+        drop(settings);
+        assert_eq!(std::sync::Arc::strong_count(&held), 1);
+        // SAFETY: the reference taken above.
+        unsafe { (g.g_object_unref)(ptr) };
+    }
+
+    #[test]
+    fn a_signal_glib_refuses_releases_its_closure_at_once() {
+        let schema = gio()
+            .and_then(SchemaSource::default)
+            .and_then(|source| source.lookup("org.gnome.system.proxy"));
+        let Some(schema) = schema else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "org.gnome.system.proxy schema is not installed on a CI runner"
+            );
+            eprintln!("org.gnome.system.proxy is not installed; nothing to connect to");
+            return;
+        };
+        let mut settings = schema.settings();
+        let held = std::sync::Arc::new(());
+        let clone = std::sync::Arc::clone(&held);
+        settings.connect(c"no-such-signal", move || {
+            let _ = &clone;
+        });
+        assert_eq!(std::sync::Arc::strong_count(&held), 1);
+        assert!(settings.handlers.is_empty());
     }
 }

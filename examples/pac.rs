@@ -7,7 +7,7 @@
 //!
 //! Two things to watch here.
 //!
-//! **The script body is an input.** `ProxyMode::Pac` carries a *URL*, and the crate will
+//! **The script body is an input.** `PacSource::Url` carries a *URL*, and the crate will
 //! not download it; that would mean an HTTP client in the dependency graph of a crate that
 //! keeps its dependencies to almost none. `pac::requirement()` tells you what to fetch
 //! before you commit to a request, and `resolve_with_pac()` says the same thing as
@@ -20,17 +20,17 @@
 //! turned on.
 
 use proxy_watch::pac::{PacPolicy, PacRequirement, PacScript, requirement};
-use proxy_watch::{Error, ProxyConfig, ProxyConfigSource, ProxyMode, ProxyWatcher, Url};
+use proxy_watch::{Error, ProxyConfig, ProxyConfigSource, ProxyWatcher, SourceRecord, Url};
 
 /// Stands in for the file your HTTP client would have fetched from `AutoConfigURL`.
 const SCRIPT: &str = "
     function FindProxyForURL(url, host) {
-        // Unqualified names and the intranet never go through the proxy.
+        // Unqualified names and the intranet do not go through the proxy.
         if (isPlainHostName(host)) { return 'DIRECT'; }
         if (dnsDomainIs(host, '.corp.example')) { return 'DIRECT'; }
 
         // Anything that resolves inside the corporate network is local too. With the
-        // default policy `dnsResolve` returns null and this test simply never fires.
+        // default policy `dnsResolve` returns null and this test does not fire.
         var ip = dnsResolve(host);
         if (ip != null && isInNet(ip, '10.0.0.0', '255.0.0.0')) { return 'DIRECT'; }
 
@@ -47,17 +47,17 @@ const DEFAULT_URLS: &[&str] = &[
 
 /// Drop any `user:password@` before printing a PAC URL.
 ///
-/// The crate masks credentials in everything it renders itself: `ProxyMode`'s `Debug`,
-/// every `Error`'s `Display`. Reach past those into a `Url` field, as the two call sites
-/// below do, and the masking is yours to redo: a `PacRequirement::Fetch` or a
-/// `PacFetchRequired` carries the URL exactly as the machine had it, credentials and all,
+/// The crate masks credentials in everything it renders itself: `PacSource`'s `Debug`,
+/// every `Error`'s `Display`. Reach past those into a `Url` field, as the calls below do,
+/// and the masking is yours to redo: a `PacRequirement::Fetch` or a `PacFetchRequired`
+/// carries the URL exactly as the machine had it, credentials and all,
 /// because that is what the caller has to fetch.
 ///
 /// A `String` and not a `Url`, so that the failing path cannot be ignored by accident.
 /// `Url::set_username` answers `Err` rather than leaving the URL unchanged without an
-/// error, and `url` 2.5.8 refuses three cases: no host, an empty host, and the `file`
-/// scheme. That last one is reachable here: a PAC URL is whatever the machine has
-/// configured, and `file:` is a legal thing to configure. On `Err` the clone is still the
+/// error. `url` 2.5.8 refuses a URL with no host, an empty host, or the `file` scheme. The
+/// `file` case is reachable here: a PAC URL is whatever the machine has configured, and
+/// `file:` is a legal thing to configure. On `Err` the clone is still the
 /// original, so returning it would print the credentials this function exists to hide.
 fn without_credentials(url: &Url) -> String {
     let mut safe = url.clone();
@@ -68,12 +68,11 @@ fn without_credentials(url: &Url) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // What the machine is configured with, if anything is readable here.
     match ProxyWatcher::new() {
         Ok(watcher) => {
             let current = watcher.current();
-            println!("system effective mode: {:?}", current.effective);
-            match requirement(&current.effective) {
+            println!("system effective mode: {:?}", current.effective());
+            match requirement(current.effective()) {
                 PacRequirement::Fetch(url) => {
                     let url = without_credentials(url);
                     println!("  this machine needs the script at {url} fetched by you");
@@ -91,10 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => println!("system configuration unavailable: {error}"),
     }
 
-    // Pretend the script above came back from `AutoConfigURL`.
     let pac_url = Url::parse("http://wpad.corp.example/proxy.pac")?;
-    let config =
-        ProxyConfig::from_source(ProxyConfigSource::Registry, ProxyMode::pac(pac_url.clone()));
+    let config = ProxyConfig::from_records(vec![SourceRecord::pac(
+        ProxyConfigSource::Registry,
+        pac_url.clone(),
+    )]);
     let script = PacScript::new(SCRIPT);
 
     let policy = if std::env::var_os("PAC_ALLOW_DNS").is_some() {
@@ -107,7 +107,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         PacPolicy::new()
     };
 
-    // Forgetting to pass the script is not a silent "direct": it names what to fetch.
     if let Err(Error::PacFetchRequired { url }) =
         proxy_watch::resolve_with_pac(&config, &Url::parse("http://example.net/")?, None, &policy)
     {
@@ -126,29 +125,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let url = Url::parse(input)?;
         match proxy_watch::resolve_with_pac(&config, &url, Some(&script), &policy) {
             Ok(steps) => {
-                // The same shape as `examples/resolve.rs`, and for the same two reasons
-                // `to_url()`'s own doc gives. It answers `None` for a host no URL can hold
-                // as well as for `Direct`, so reading its `None` as "direct" teaches a
-                // misreading that would tell the reader to bypass the proxy the
-                // administrator configured. And the URL it builds carries the proxy's
-                // credentials verbatim: a PAC script is free to return
-                // `PROXY alice:hunter2@p:8080`, and printing that puts a password in the
-                // terminal and in whatever collects it. `Display` on the endpoint never
-                // does.
                 let decision: Vec<String> = steps
                     .iter()
-                    .map(|step| match step.endpoint() {
-                        // `endpoint()` is `None` for `Direct` and for nothing else.
-                        None => "DIRECT".to_owned(),
-                        Some(endpoint) => match endpoint.scheme_hint {
-                            // The hint is the scheme to print: `socks5h` vs `socks5` says
-                            // who resolves the host name.
-                            Some(_) => endpoint.to_string(),
-                            // Without a hint it prints a bare `host:port`, so name the
-                            // protocol from the step. (`scheme()` is `None` only for
-                            // `Direct`, which the arm above already took.)
-                            None => format!("{}://{endpoint}", step.scheme().unwrap_or("?")),
-                        },
+                    .map(|step| {
+                        step.endpoint()
+                            .map_or_else(|| "DIRECT".to_owned(), ToString::to_string)
                     })
                     .collect();
                 println!("{input} -> {}", decision.join(", "));

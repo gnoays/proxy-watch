@@ -1,6 +1,3 @@
-// The source of `receiver.dex` next to it, which `receiver.rs` loads at run time.
-// `cargo xtask android-dex` rebuilds the dex from this file, and `--check` fails when the
-// two disagree.
 package proxywatch;
 
 import android.content.BroadcastReceiver;
