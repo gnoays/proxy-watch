@@ -1,51 +1,13 @@
-//! Windows watch backend integration tests.
-//!
-//! These tests write to the **real** `HKCU\Software\Microsoft\Windows\CurrentVersion\
-//! Internet Settings` key, so they must not run concurrently. A bare `cargo test` is safe
-//! because it does not run them at all: they are `#[ignore]`, for the reason below. For
-//! the runs that *do* execute them, [`REGISTRY_LOCK`] enforces the serialisation from
-//! inside [`RegistryGuard::acquire`]; `--test-threads=1` (which CI still passes for every
-//! integration-test job) is belt-and-braces rather than the mechanism.
-//!
-//! Every test that writes `HKCU\...\Internet Settings` takes a [`RegistryGuard`] first,
-//! which snapshots the five documented proxy values and restores them from `Drop`,
-//! including on panic, and including deleting values that did not exist before. The one
-//! exception, `a_group_policy_key_created_after_the_watcher_starts_is_detected`, writes
-//! only under `HKEY_LOCAL_MACHINE` and uses [`PolicyKeyGuard`] instead. Acquiring the guard
-//! also forces real WPAD auto-detect off for its lifetime (see
-//! [`RegistryGuard::force_wpad_auto_detect_off`]): a freshly provisioned machine (such as a
-//! CI runner) otherwise has it on by default, which this file's tests cannot see through
-//! the five plain values alone.
-//!
-//! # Why every test here is `#[ignore]`
-//!
-//! The guard restores what it changed, but restoring is a *recovery*, not a *promise*: it
-//! runs on the developer's own machine, against the key their browser and every other
-//! program on it reads, and only a `Drop` that runs puts it back. A killed process, a
-//! debugger stop, a power loss: any of those leaves fixture values behind, and a defect in
-//! this very fixture can destroy the machine's real `ProxyOverride`. Nothing about the
-//! crate requires a developer to accept that risk on every `cargo test`.
-//!
-//! So these tests do not run by default. They are not broken and not deferred: **CI is
-//! where they belong**, on a throwaway `windows-latest` runner that is discarded
-//! afterwards, and `.github/workflows/ci.yml` passes `--include-ignored` to its unit-test
-//! step and to its three integration-test steps, so they run there on every push. (The
-//! separate feature-matrix job does not: it exists for build shapes nothing else runs, not
-//! for the machine's real settings.) To run them here deliberately:
-//!
-//! ```text
-//! cargo test --test windows_watch --all-features -- --ignored --test-threads=1
-//! ```
-//!
-//! The same applies to `tests/pac_winhttp_registry.rs` and to the three
-//! `wpad_fallback*` unit tests in `src/sys/win/mod.rs`.
 #![cfg(windows)]
 
 mod support;
 
 use std::time::{Duration, Instant};
 
-use proxy_watch::{ProxyMode, ProxyWatcher, Scheme, WatchEvent, WatchOptions, read_with_options};
+use proxy_watch::{
+    Effective, PacSource, ProxyEntry, ProxyWatcher, Scheme, WatchEvent, WatchOptions,
+    read_with_options,
+};
 
 use support::{Next, expect_config, next};
 
@@ -61,11 +23,6 @@ use windows::core::PCWSTR;
 
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// The group-policy Internet Settings leaf and its strict ancestors, leaf first. The leaf
-/// duplicates the private `POLICY_INTERNET_SETTINGS` string in `src/sys/win/mod.rs`; the
-/// remaining five match the ancestor walk `group_policy_ancestors()` in
-/// `src/sys/win/notify.rs` (which omits the leaf). Used by [`PolicyKeyGuard`] to
-/// create/tear down the path.
 const GROUP_POLICY_ANCESTORS: [&str; 6] = [
     r"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings",
     r"Software\Policies\Microsoft\Windows\CurrentVersion",
@@ -75,7 +32,6 @@ const GROUP_POLICY_ANCESTORS: [&str; 6] = [
     "Software",
 ];
 
-/// The values the guard snapshots and restores.
 const MANAGED_VALUES: [&str; 5] = [
     "ProxyEnable",
     "ProxyServer",
@@ -84,66 +40,25 @@ const MANAGED_VALUES: [&str; 5] = [
     "AutoDetect",
 ];
 
-/// A proxy address no real machine uses, so a leftover value cannot be mistaken for a
-/// genuine configuration.
 const TEST_PROXY: &str = "127.0.0.1:18080";
 
-/// A second such address, for the change that has to arrive *after* one already has. It
-/// differs from [`TEST_PROXY`] because a `RegSetValueExW` writing back the value a key
-/// already holds signals nothing: the measurement
-/// `rewriting_an_identical_value_does_not_emit` is built on that.
 const TEST_PROXY_MOVED: &str = "127.0.0.1:18081";
 
-/// `HKCU\...\Internet Settings\Connections`, which stores the per-connection LAN
-/// settings a second time, as two binary blobs. See
-/// [`RegistryGuard::force_wpad_auto_detect_off`] for why this fixture has to reach
-/// into it at all.
 const CONNECTIONS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 
-/// The two values under [`CONNECTIONS`] that mirror each other and carry
-/// `INTERNET_PER_CONN_FLAGS`; see [`RegistryGuard::force_wpad_auto_detect_off`].
 const CONNECTION_SETTINGS_VALUES: [&str; 2] = ["DefaultConnectionSettings", "SavedLegacySettings"];
 
-/// Byte offset of the `INTERNET_PER_CONN_FLAGS` `DWORD` inside each blob named in
-/// [`CONNECTION_SETTINGS_VALUES`]: `u32 version; u32 counter; u32 flags; u32
-/// proxy_len; u32 bypass_len; u32 pac_len;` followed by that many bytes of string
-/// data. Undocumented by Microsoft ([Setting and Retrieving Internet Options][ms-ie-opts]
-/// instead warns: *"Client applications should not use registry functions to change the
-/// default values of the Internet options..."*), but this offset has been stable since
-/// Windows 7 and holds against a real blob on Windows 11: the bytes at this offset flip in
-/// lockstep with the real "Automatically detect settings" checkbox, toggled through the
-/// documented `InternetSetOption` per-connection API, while every other byte (including
-/// the stale proxy/bypass/PAC strings) stays untouched. That is also what shows that
-/// `WinHttpGetIEProxyConfigForCurrentUser` ignores those strings in the blob and reads the
-/// plain `ProxyServer`/`ProxyOverride`/`AutoConfigURL` values instead. Only the
-/// auto-detect *flag* comes from here.
-///
-/// [ms-ie-opts]: https://learn.microsoft.com/en-us/windows/win32/wininet/setting-and-retrieving-internet-options
 const CONNECTION_FLAGS_OFFSET: usize = 8;
 
-/// The `PROXY_TYPE_AUTO_DETECT` bit of `INTERNET_PER_CONN_FLAGS` (`wininet.h`).
 const PROXY_TYPE_AUTO_DETECT: u32 = 0x08;
 
-/// The `PROXY_TYPE_DIRECT` bit of `INTERNET_PER_CONN_FLAGS` (`wininet.h`), used for the
-/// flags word of a freshly minted blob in
-/// [`RegistryGuard::force_wpad_auto_detect_off`].
 const PROXY_TYPE_DIRECT: u32 = 0x01;
 
-/// Every bit `INTERNET_PER_CONN_FLAGS` defines (`wininet.h`): `PROXY_TYPE_DIRECT`,
-/// `PROXY_TYPE_PROXY`, `PROXY_TYPE_AUTO_PROXY_URL` and `PROXY_TYPE_AUTO_DETECT`.
-///
-/// Used to recognise the flags word rather than trust its offset: a DWORD carrying bits
-/// outside this mask is not `INTERNET_PER_CONN_FLAGS`, whatever else it may be.
 const PROXY_TYPE_KNOWN_BITS: u32 = 0x0f;
 
-// --------------------------------------------------------------------------------
-// tests
-// --------------------------------------------------------------------------------
-
-/// The current configuration is delivered once, at subscription time.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn subscription_emits_the_current_configuration() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
@@ -152,7 +67,7 @@ fn subscription_emits_the_current_configuration() {
     let first = expect_config(&mut watcher, Duration::from_secs(1));
 
     assert_eq!(first, watcher.current());
-    assert_eq!(first.effective, ProxyMode::Direct);
+    assert_eq!(first.effective(), Effective::Direct);
     assert!(
         first
             .source(proxy_watch::ProxyConfigSource::Registry)
@@ -162,30 +77,16 @@ fn subscription_emits_the_current_configuration() {
     );
 }
 
-/// One logical change produces exactly one emission, within the 1 second
-/// detection-latency SLO, and the per-user key is still armed afterwards, so a second
-/// change arrives too.
-///
-/// The second half is what holds `crate::sys::win::notify::rearm` on the route every
-/// watcher has. `RegNotifyChangeKeyValue` is single-shot, so a watcher that stopped
-/// re-arming would deliver its first change and then nothing, for the rest of its life,
-/// with `health()` still reporting every route live. The only other test in this file that
-/// asks for a second notification through one registration is
-/// `lifting_a_group_policy_is_detected_and_leaves_the_route_alive`, which arms an HKLM
-/// policy key and self-skips without an elevated process.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn a_registry_change_is_emitted_exactly_once() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
 
     let mut watcher = ProxyWatcher::new().expect("watcher");
     let initial = expect_config(&mut watcher, Duration::from_secs(1));
-    assert_eq!(initial.effective, ProxyMode::Direct);
+    assert_eq!(initial.effective(), Effective::Direct);
 
-    // `ProxyEnable` is written last: while it is still 0 the intermediate states all read
-    // back as `Direct`, so this is one *logical* change even if the three writes end up in
-    // different debounce windows.
     let started = Instant::now();
     guard
         .settings
@@ -200,12 +101,13 @@ fn a_registry_change_is_emitted_exactly_once() {
     let latency = started.elapsed();
     println!("detection latency (debounce included): {latency:?}");
 
-    let endpoint = changed
-        .effective
-        .endpoint_for(Scheme::Http)
+    let manual = changed.effective().manual().expect("static proxies");
+    let endpoint = manual
+        .entry_for(Scheme::Http)
+        .and_then(|entry| entry.endpoint())
         .expect("a manual proxy endpoint");
     assert_eq!(endpoint.authority(), TEST_PROXY);
-    let bypass = changed.effective.bypass().expect("bypass rules");
+    let bypass = &manual.bypass;
     assert!(bypass.excludes_simple_hostnames());
     assert!(bypass.matches_authority("host.example.test"));
 
@@ -215,7 +117,6 @@ fn a_registry_change_is_emitted_exactly_once() {
     );
     assert_eq!(changed, watcher.current());
 
-    // Exactly once: nothing else may arrive for the same change.
     assert!(
         matches!(
             next(&mut watcher, Duration::from_millis(800)),
@@ -224,16 +125,15 @@ fn a_registry_change_is_emitted_exactly_once() {
         "a single logical change emitted more than one snapshot"
     );
 
-    // Then move the proxy again. This snapshot can only reach the caller through a
-    // registration renewed after the first wake.
     guard
         .settings
         .write("ProxyServer", &Value::Sz(TEST_PROXY_MOVED.to_owned()));
     let moved = expect_config(&mut watcher, Duration::from_secs(2));
     assert_eq!(
         moved
-            .effective
-            .endpoint_for(Scheme::Http)
+            .effective()
+            .manual()
+            .and_then(|manual| manual.entry_for(Scheme::Http)?.endpoint())
             .expect("a manual proxy endpoint")
             .authority(),
         TEST_PROXY_MOVED,
@@ -241,50 +141,18 @@ fn a_registry_change_is_emitted_exactly_once() {
     );
 }
 
-/// The same SLO under the condition [`proxy_watch::WatchOptions::debounce`]'s own
-/// documentation makes the promise for: a storm of writes that outlasts the window.
-///
-/// That documentation calls the window *fixed*: it "opens on the first change, and further
-/// changes inside it are folded into the same emission rather than pushing it back. The
-/// wait after a change is therefore bounded by this value however long the storm of changes
-/// behind it lasts." It is a promise the public API makes on every platform, and on this
-/// one no other test checks it: reopening the deadline on each `Wake::Key` (the sliding
-/// window that sentence exists to deny) leaves every other test in this file green, the
-/// one above included, because a single logical change never reopens anything.
-///
-/// What it costs is a machine whose Internet Settings are being rewritten in a loop: the
-/// watcher reports nothing at all until the rewriting stops. That is not exotic. A single
-/// trip through the Windows proxy settings UI writes several of these values, and each one
-/// whose bytes move fires `RegNotifyChangeKeyValue`, enough of them, close enough
-/// together, to be the storm. Only the ones that move: a `RegSetValueExW` writing back what
-/// the value already holds signals nothing, which is why the loop below rotates its data
-/// rather than repeating it, and is the measurement
-/// `rewriting_an_identical_value_does_not_emit` at the bottom of this file is built on.
-///
-/// The storm runs on this thread rather than a second one because [`RegistryGuard`]'s `HKEY`
-/// is not `Send`, and polling between writes is the truer shape anyway: the writes go on
-/// while the watcher is being waited on.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn a_storm_that_outlasts_the_window_is_still_reported_inside_it() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
 
     let mut watcher = ProxyWatcher::new().expect("watcher");
     assert_eq!(
-        expect_config(&mut watcher, Duration::from_secs(1)).effective,
-        ProxyMode::Direct
+        expect_config(&mut watcher, Duration::from_secs(1)).effective(),
+        Effective::Direct
     );
 
-    // Writes for well past the 200 ms default window, each one moving bytes. This loop does
-    // not rewrite the same value, because a `RegSetValueExW` whose data equals what the
-    // value already holds does not signal `RegNotifyChangeKeyValue` at all: a storm built
-    // out of such writes is not a storm, and this test would go green under the very
-    // mutation it exists to catch.
-    //
-    // `ProxyServer` and `ProxyEnable` are therefore set once, and the storm runs on
-    // `ProxyOverride`, whose two values differ from each other and leave the proxy this
-    // test reads about untouched.
     let started = Instant::now();
     let storm_until = started + Duration::from_secs(2);
     let mut arrived = None;
@@ -321,8 +189,9 @@ fn a_storm_that_outlasts_the_window_is_still_reported_inside_it() {
     println!("registry detection latency under a storm: {latency:?}");
     assert_eq!(
         config
-            .effective
-            .endpoint_for(Scheme::Http)
+            .effective()
+            .manual()
+            .and_then(|manual| manual.entry_for(Scheme::Http)?.endpoint())
             .expect("a manual proxy endpoint")
             .authority(),
         TEST_PROXY
@@ -333,34 +202,66 @@ fn a_storm_that_outlasts_the_window_is_still_reported_inside_it() {
     );
 }
 
-/// A write that does not change the effective configuration is swallowed, and on Windows
-/// it is swallowed one layer lower than this test can see.
-///
-/// The reading to resist is that the write fires `RegNotifyChangeKeyValue` and the crate's
-/// equality check is what stops it. Measured while building
-/// `a_storm_that_outlasts_the_window_is_still_reported_inside_it`: it does not fire.
-/// Fourteen `RegSetValueExW` calls whose data equalled what the value already held produced
-/// **zero** wakes, against two wakes for the two writes that moved bytes. So the watcher is
-/// never woken here at all, and this test cannot be evidence for
-/// [`proxy_watch::ProxyWatcher`]'s equality skip. That skip is held directly, at the layer
-/// it lives in, by `the_initial_value_is_queued_once_and_equality_skips_repeats` in
-/// `src/watch.rs`.
-///
-/// What is left is still worth holding, and is the same promise from the caller's side:
-/// touching a value without changing it produces no event, whichever of the two layers
-/// declines to produce it. The second half is what keeps that from being vacuous.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
+fn the_last_snapshot_after_a_storm_carries_the_last_write() {
+    let guard = RegistryGuard::acquire();
+    guard.write_direct_baseline();
+    guard
+        .settings
+        .write("ProxyServer", &Value::Sz(TEST_PROXY.to_owned()));
+    guard.settings.write("ProxyEnable", &Value::Dword(1));
+    settle();
+
+    let options = WatchOptions::new().with_debounce(Duration::ZERO);
+    let mut watcher = ProxyWatcher::with_options(options).expect("watcher");
+    let _ = expect_config(&mut watcher, Duration::from_secs(1));
+
+    for round in 0..10 {
+        let until = Instant::now() + Duration::from_millis(150);
+        let mut pass = 0usize;
+        let mut last_written = String::new();
+        while Instant::now() < until {
+            last_written = format!("storm-{round}-{pass}.example.test");
+            guard
+                .settings
+                .write("ProxyOverride", &Value::Sz(format!("*.{last_written}")));
+            pass += 1;
+        }
+
+        let mut last = None;
+        loop {
+            match next(&mut watcher, Duration::from_millis(500)) {
+                Next::Item(WatchEvent::Snapshot { state, .. }) => last = Some(state.config),
+                Next::Timeout => break,
+                other => panic!("round {round}: expected a snapshot, got {other:?}"),
+            }
+        }
+        let last = last.unwrap_or_else(|| panic!("round {round}: the storm emitted nothing"));
+        assert!(
+            last.effective()
+                .manual()
+                .expect("static proxies")
+                .bypass
+                .matches_authority(&format!("host.{last_written}")),
+            "round {round}: the watcher went quiet on a value older than the last write \
+             ({pass} writes): {:?}",
+            last.effective()
+        );
+        assert_eq!(last, watcher.current());
+    }
+}
+
+#[test]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn rewriting_an_identical_value_does_not_emit() {
     let guard = RegistryGuard::acquire();
     guard.write_manual_baseline();
 
     let mut watcher = ProxyWatcher::new().expect("watcher");
     let initial = expect_config(&mut watcher, Duration::from_secs(1));
-    assert!(!initial.effective.is_direct());
+    assert!(!initial.effective().is_direct());
 
-    // A real registry write that leaves the configuration byte for byte identical; see the
-    // doc comment for which layer declines to report it.
     let unchanged = guard.settings.read("ProxyOverride");
     guard.settings.write("ProxyOverride", &unchanged);
     guard
@@ -375,37 +276,29 @@ fn rewriting_an_identical_value_does_not_emit() {
         "an unchanged touch must not be emitted"
     );
 
-    // ... and the watcher is still alive afterwards, which is what makes the assertion
-    // above meaningful rather than vacuous.
     guard.settings.write("ProxyEnable", &Value::Dword(0));
     let after = expect_config(&mut watcher, Duration::from_secs(2));
-    assert_eq!(after.effective, ProxyMode::Direct);
+    assert_eq!(after.effective(), Effective::Direct);
 }
 
-/// `Drop` stops the thread and releases every handle.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn dropping_watchers_leaks_neither_threads_nor_handles() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
 
-    // Warm up: the first watcher makes the process load winhttp.dll and friends, whose
-    // handles must not be counted as a leak.
     drop(ProxyWatcher::new().expect("watcher"));
 
     let before = process_handle_count();
     let started = Instant::now();
     for _ in 0..30 {
         let watcher = ProxyWatcher::new().expect("watcher");
-        // Touch the watcher so the thread has certainly started.
         let _ = watcher.current();
         drop(watcher);
     }
     let elapsed = started.elapsed();
     let after = process_handle_count();
 
-    // `Watch::drop` joins the thread, so a thread that refused to stop would hang here
-    // rather than accumulate; the elapsed time is the actual thread-leak assertion.
     assert!(
         elapsed < Duration::from_secs(10),
         "30 create/drop cycles took {elapsed:?}; the watcher thread is not stopping promptly"
@@ -416,24 +309,8 @@ fn dropping_watchers_leaks_neither_threads_nor_handles() {
     );
 }
 
-/// The group policy source is opt-out, and turning it off keeps the per-user view.
-///
-/// `with_group_policy(false)` only gates [`proxy_watch::ProxyConfigSource::GroupPolicy`];
-/// it does not gate the always-on, purely informational
-/// [`proxy_watch::ProxyConfigSource::WinHttpDefault`] source (`src/sys/win/mod.rs`'s
-/// module docs), which every `read_config` call attempts regardless of `WatchOptions` and
-/// which never drives `effective`. So this test checks for `GroupPolicy`'s absence and
-/// `Registry`'s presence directly, rather than asserting a total source count.
-///
-/// The absence half is vacuous on a host with no proxy GPO, which is most hosts and the
-/// usual CI runner: `write_direct_baseline` writes per-user keys, and this test does not
-/// take the `PolicyKeyGuard` that installs a real policy, which needs elevation anyway.
-/// What is not vacuous anywhere is the *relation* between the two source lists,
-/// and `read_once.rs`'s `turning_group_policy_off_removes_that_source_and_disturbs_no_other`
-/// pins that without `--ignored`. This test's own value is the live watcher: that the
-/// option survives construction and a shorter debounce window still delivers.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn group_policy_watching_can_be_disabled() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
@@ -459,7 +336,6 @@ fn group_policy_watching_can_be_disabled() {
         initial.sources
     );
 
-    // A shorter debounce window must still deliver the change.
     guard
         .settings
         .write("ProxyServer", &Value::Sz(TEST_PROXY.to_owned()));
@@ -467,35 +343,17 @@ fn group_policy_watching_can_be_disabled() {
     let changed = expect_config(&mut watcher, Duration::from_secs(2));
     assert_eq!(
         changed
-            .effective
-            .endpoint_for(Scheme::All)
+            .effective()
+            .manual()
+            .and_then(|manual| manual.entry_for(Scheme::All)?.endpoint())
             .expect("endpoint")
             .authority(),
         TEST_PROXY
     );
 }
 
-/// Turning group policy off must suppress a policy that is **present**.
-///
-/// That is the option's whole purpose, and this test is the only thing measuring it: every
-/// other place it is asserted runs on a machine with no proxy GPO and so asserts the absence
-/// of something absent anyway. `group_policy_watching_can_be_disabled` above installs no
-/// policy; `tests/read_once.rs`'s
-/// `turning_group_policy_off_removes_that_source_and_disturbs_no_other` says in its own
-/// comment that its first half is vacuous without one. The two tests that *do* install a
-/// policy both read with the option left on. Dropping the `options.watch_group_policy &&`
-/// guard in `read_config` therefore leaves the rest of the tree green, on this machine and
-/// on the CI runner alike.
-///
-/// A watcher is not needed and would only add a debounce window to wait on: the option is
-/// read on the way into `read_config`, and [`read_with_options`] takes the same path. The
-/// read with the option *on* is not decoration: it is what makes the assertion below a
-/// suppression rather than a machine that had no policy to suppress.
-///
-/// Needs an elevated process to write under `HKLM`, and self-skips through
-/// `PolicyKeyGuard::prepare` like the two tests below it.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn turning_group_policy_off_suppresses_a_policy_that_is_really_there() {
     let registry = RegistryGuard::acquire();
     registry.write_direct_baseline();
@@ -512,11 +370,9 @@ fn turning_group_policy_off_suppresses_a_policy_that_is_really_there() {
         "the policy just written must be visible, or the suppression below proves nothing: {:?}",
         seen.sources
     );
-    // Informational, like every policy entry: the per-user store leads, so the direct HKCU
-    // baseline answers either way and `sources` is where the suppression shows.
     assert_eq!(
-        seen.effective,
-        ProxyMode::Direct,
+        seen.effective(),
+        Effective::Direct,
         "the direct HKCU baseline answers over a policy Windows itself does not read: {:?}",
         seen.sources
     );
@@ -531,16 +387,15 @@ fn turning_group_policy_off_suppresses_a_policy_that_is_really_there() {
         suppressed.sources
     );
     assert_eq!(
-        suppressed.effective,
-        ProxyMode::Direct,
+        suppressed.effective(),
+        Effective::Direct,
         "with the policy out of the way the direct HKCU baseline answers: {:?}",
         suppressed.sources
     );
 }
 
-/// A PAC URL is reported as [`ProxyMode::Pac`], and beats the static servers.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn an_auto_config_url_is_reported_as_pac() {
     let guard = RegistryGuard::acquire();
     guard.write_manual_baseline();
@@ -554,34 +409,66 @@ fn an_auto_config_url_is_reported_as_pac() {
     );
 
     let changed = expect_config(&mut watcher, Duration::from_secs(2));
-    match &changed.effective {
-        ProxyMode::Pac { url, .. } => assert_eq!(url.as_str(), "http://pac.example.test/proxy.pac"),
-        other => panic!("expected a PAC mode, got {other:?}"),
+    match &changed.effective() {
+        Effective::Pac(PacSource::Url(url)) => {
+            assert_eq!(url.as_str(), "http://pac.example.test/proxy.pac")
+        }
+        other => panic!("expected a PAC URL, got {other:?}"),
     }
 }
 
-/// A group policy key created **after** the watcher has already started must still be
-/// detected. `Watch::armed` cannot watch the leaf key directly for this (a key that does
-/// not exist yet cannot be opened at all), so `arm_group_policy_key` instead watches the
-/// nearest existing ancestor with `bWatchSubtree = TRUE`; this test is the end-to-end
-/// proof that the ancestor catches the leaf's creation.
-///
-/// Writing under `HKEY_LOCAL_MACHINE\Software\Policies` needs administrator privileges,
-/// which a plain `cargo test` run does not have. Rather than fail there, this test probes
-/// for write access first and skips when it is missing, through `support::skip_or_fail`,
-/// so the test skips locally but fails under CI. That is *not* the allow-listed skip used
-/// by `tests/linux_watch.rs` for its Flatpak-only test, which skips under CI too;
-/// `PolicyKeyGuard::prepare`'s own doc has the reason. To exercise it for real, open an
-/// elevated ("Run as administrator") shell and run:
-///
-/// ```text
-/// cargo test --test windows_watch -- --test-threads=1 --nocapture group_policy_key_created_after
-/// ```
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
+fn a_static_proxy_beside_an_auto_config_url_is_read_into_the_same_record() {
+    let guard = RegistryGuard::acquire();
+    guard.write_manual_baseline();
+    guard.settings.write(
+        "AutoConfigURL",
+        &Value::Sz("http://pac.example.test/proxy.pac".to_owned()),
+    );
+    settle();
+
+    let config = read_with_options(&WatchOptions::new()).expect("read");
+    assert!(
+        matches!(config.effective(), Effective::Pac(PacSource::Url(_))),
+        "{:?}",
+        config.effective()
+    );
+    let record = config.primary().expect("the per-user record");
+    let manual = record
+        .settings
+        .manual
+        .as_ref()
+        .unwrap_or_else(|| panic!("the static proxy must sit beside the PAC URL: {config:?}"));
+    assert_eq!(
+        manual
+            .entry_for(Scheme::Http)
+            .and_then(ProxyEntry::endpoint)
+            .unwrap_or_else(|| panic!("an HTTP endpoint: {manual:?}"))
+            .authority(),
+        TEST_PROXY
+    );
+
+    guard.settings.write("ProxyEnable", &Value::Dword(0));
+    settle();
+    let config = read_with_options(&WatchOptions::new()).expect("read");
+    assert!(
+        matches!(config.effective(), Effective::Pac(PacSource::Url(_))),
+        "{:?}",
+        config.effective()
+    );
+    assert_eq!(
+        config
+            .primary()
+            .and_then(|record| record.settings.manual.as_ref()),
+        None,
+        "a static proxy switched off leaves its slot empty: {config:?}"
+    );
+}
+
+#[test]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn a_group_policy_key_created_after_the_watcher_starts_is_detected() {
-    // `PolicyKeyGuard::prepare` reports why, distinguishing an allow-listed developer-
-    // machine skip from a `support::skip_or_fail`-gated one; see its doc.
     let Some(guard) = PolicyKeyGuard::prepare() else {
         return;
     };
@@ -596,9 +483,6 @@ fn a_group_policy_key_created_after_the_watcher_starts_is_detected() {
         initial.sources
     );
 
-    // The change under test: the leaf key (and any still-missing ancestors above it,
-    // down to `guard`'s `created_root`) is created here, strictly after the watcher
-    // armed itself over whichever ancestor already existed at that time.
     guard.write_manual_baseline();
 
     let changed = expect_config(&mut watcher, Duration::from_secs(2));
@@ -612,27 +496,8 @@ fn a_group_policy_key_created_after_the_watcher_starts_is_detected() {
     );
 }
 
-/// A group policy key **deleted** while the watcher runs must be detected too, and must
-/// leave the route able to see the next policy.
-///
-/// This is the scenario `group_policy_ancestors()` exists for, and it says so: watching the
-/// leaf directly would let a `gpupdate` that lifts a policy delete the key out from under
-/// the handle, fail the re-arm, and retire
-/// [`proxy_watch::ProxyConfigSource::GroupPolicy`] for the life of the process, after
-/// which a policy re-applied later is never seen again. This test is the only thing that
-/// measures that consequence; `the_leaf_key_itself_is_never_a_candidate` measures the
-/// candidate *list* alone.
-///
-/// So the policy is installed **before** the watcher arms (that is what puts the armed key
-/// on the leaf's parent rather than further up) and the test then removes it, observes the
-/// removal, and re-applies it. The second detection can only happen through a registration
-/// that outlived the deletion.
-///
-/// Needs an elevated process for the same reason
-/// `a_group_policy_key_created_after_the_watcher_starts_is_detected` does, and self-skips
-/// the same way through `PolicyKeyGuard::prepare`.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
     let registry = RegistryGuard::acquire();
     registry.write_direct_baseline();
@@ -640,9 +505,6 @@ fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
     let Some(policy) = PolicyKeyGuard::prepare() else {
         return;
     };
-    // Before the watcher, unlike the creation test above: the leaf exists when
-    // `arm_group_policy_key` runs, so the ancestor it settles on is the leaf's parent,
-    // the key the deletion below has to leave standing.
     policy.write_manual_baseline();
 
     let mut watcher = ProxyWatcher::new().expect("watcher");
@@ -654,29 +516,23 @@ fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
         "the policy was applied before the watcher started: {:?}",
         initial.sources
     );
-    // Not `effective` (a group policy entry never is, see
-    // [`proxy_watch::ProxyConfigSource::GroupPolicy`]). What its removal has to change is
-    // the source list, and the entry has to be the policy's own value for that to mean
-    // anything: `write_manual_baseline` wrote a static proxy under HKLM while
-    // `write_direct_baseline` wrote `Direct` under HKCU, so the two disagree here and the
-    // answer is the per-user one.
     assert!(
         !initial
             .source(proxy_watch::ProxyConfigSource::GroupPolicy)
             .expect("just asserted")
+            .effective()
             .is_direct(),
         "the policy entry must carry the static proxy that was written to it: {:?}",
         initial.sources
     );
     assert_eq!(
-        initial.effective,
-        ProxyMode::Direct,
+        initial.effective(),
+        Effective::Direct,
         "a policy proxy Windows itself does not read must not answer over the per-user \
          Direct baseline: {:?}",
         initial.sources
     );
 
-    // The lift itself: the leaf and everything in it, and nothing above it.
     delete_hklm_key_tree(GROUP_POLICY_ANCESTORS.first().expect("non-empty"));
 
     let lifted = expect_config(&mut watcher, Duration::from_secs(2));
@@ -688,8 +544,8 @@ fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
         lifted.sources
     );
     assert_eq!(
-        lifted.effective,
-        ProxyMode::Direct,
+        lifted.effective(),
+        Effective::Direct,
         "the per-user Direct baseline answered before the lift and still answers after it, \
          unchanged by design, and asserted so a lift that broke the read is not read as \
          a lift that worked"
@@ -697,13 +553,11 @@ fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
     assert!(
         !watcher
             .health()
-            .degraded
-            .contains(&proxy_watch::ProxyConfigSource::GroupPolicy),
+            .is_degraded(proxy_watch::ProxyConfigSource::GroupPolicy),
         "the deletion must not retire the group policy route: {:?}",
         watcher.health()
     );
 
-    // And the route still works: a policy applied after the lift is seen.
     policy.write_manual_baseline();
     let reapplied = expect_config(&mut watcher, Duration::from_secs(2));
     assert!(
@@ -715,28 +569,8 @@ fn lifting_a_group_policy_is_detected_and_leaves_the_route_alive() {
     );
 }
 
-/// `health()` merges construction-time [`BackendHealth`] with whatever the backend has
-/// learned since; end to end, this is `crate::sys::win::notify::Watch::health` handed to
-/// `crate::watch::merge_runtime_health` along with the (empty, on a healthy watcher)
-/// runtime state `crate::watch::Shared` holds.
-///
-/// This test does **not** trigger a genuine *runtime* degrade (a [`rearm`] failure after
-/// construction already succeeded). Of the routes [`ProxyWatcher::new`] establishes, the
-/// two under `HKEY_LOCAL_MACHINE` fail for real under `RegOverridePredefKey`, which shadows
-/// that hive with an empty key for the calling process alone, needs no privilege, and
-/// writes nothing outside `HKEY_CURRENT_USER`. The redirection is process-wide, so
-/// `tests/windows_group_policy.rs` holds that case and this file does not. The HKCU route
-/// would need an ACL edit on a live key, which is invasive on a machine this fixture does
-/// not own outright, and a failure there is fatal rather than degrading.
-///
-/// What this test checks is that `health()` threads a real value through that whole chain
-/// on a normal, healthy machine, the same baseline every other test in this file makes
-/// (full access, no group policy applied). A wholly default [`WatchHealth`] is caught,
-/// because `has_live_notifications` would be `false`. A value that kept that field and
-/// dropped only `degraded` is not: on a healthy machine `degraded` is empty either way, so
-/// replacing `Watch::health`'s copy of it with `Vec::new()` leaves this test green.
 #[test]
-#[ignore = "rewrites this machine's real Internet Settings; CI runs it with --include-ignored"]
+#[ignore = "rewrites this machine's real Internet Settings"]
 fn health_reports_every_route_live_on_a_normal_machine() {
     let guard = RegistryGuard::acquire();
     guard.write_direct_baseline();
@@ -754,34 +588,20 @@ fn health_reports_every_route_live_on_a_normal_machine() {
         "no poll interval was configured: {health:?}"
     );
 
-    // A live watcher is the only thing that can print one, and this is the only test that
-    // holds one, so this assertion is the whole of what answers for the hand-written `Debug`.
-    // Dropping the `health` field and closing the `..` each leave the rest of the tree
-    // green: the first leaves a dump that answers "what is this watcher doing" with the
-    // configuration alone, which is the half a caller could already get from `current()`;
-    // the second claims the dump is complete while the thread and the queue stay unprinted.
-    // The values defer to their own renderings, which this impl does not own.
     let state = watcher.state();
     assert_eq!(
         format!("{watcher:?}"),
         format!(
             "ProxyWatcher {{ current: {:?}, health: {:?}, .. }}",
-            state.config.effective, state.health
+            state.config.effective(),
+            state.health
         )
     );
 }
 
-// --------------------------------------------------------------------------------
-// process handle counting (used by `dropping_watchers_leaks_neither_threads_nor_handles`)
-// --------------------------------------------------------------------------------
-//
-// Stream driving (`Next`, `next`, `expect_config`) now lives in `tests/support/mod.rs`,
-// shared with `tests/linux_watch.rs` and `tests/mac_watch.rs`; see the `use support::`
-// import above.
-
 fn process_handle_count() -> u32 {
     let mut count = 0u32;
-    // SAFETY: `GetCurrentProcess` returns a pseudo handle that is always valid, and
+    // SAFETY: `GetCurrentProcess` returns a pseudo handle valid in the calling process, and
     // `count` is a valid out-parameter.
     unsafe {
         GetProcessHandleCount(GetCurrentProcess(), &raw mut count).expect("GetProcessHandleCount");
@@ -789,13 +609,6 @@ fn process_handle_count() -> u32 {
     count
 }
 
-// --------------------------------------------------------------------------------
-// registry fixture
-// --------------------------------------------------------------------------------
-
-/// A registry value in one of the three states the proxy settings use, or, in a
-/// snapshot, of any other type as it came: restoring `Absent` deletes, so a value of a
-/// type this file does not model has to be kept whole to be put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Absent,
@@ -804,7 +617,6 @@ enum Value {
     Raw(REG_VALUE_TYPE, Vec<u8>),
 }
 
-/// An open handle to `HKCU\...\Internet Settings` with read and write access.
 #[derive(Debug)]
 struct Settings(HKEY);
 
@@ -843,8 +655,6 @@ impl Settings {
                 Some(&raw mut len),
             )
         };
-        // Only an absent value is `Absent`: one that failed to read for another reason would
-        // be deleted when the snapshot is restored.
         if status == ERROR_FILE_NOT_FOUND {
             return Value::Absent;
         }
@@ -865,9 +675,6 @@ impl Settings {
         assert_eq!(status.0, 0, "reading {name}");
         data.truncate(len as usize);
 
-        // A modelled value only where `write` would put back these exact bytes: a longer
-        // `REG_DWORD`, or a `REG_SZ` with bytes past its terminator or without one, is kept
-        // as it came.
         let modelled = if kind == REG_DWORD && data.len() == 4 {
             Some(Value::Dword(u32::from_le_bytes([
                 data[0], data[1], data[2], data[3],
@@ -894,7 +701,6 @@ impl Settings {
 
     fn write(&self, name: &str, value: &Value) {
         let status = self.try_write(name, value);
-        // ERROR_FILE_NOT_FOUND when deleting an already absent value is fine.
         assert!(
             status.0 == 0 || (matches!(value, Value::Absent) && status.0 == 2),
             "writing {name}: error {}",
@@ -945,21 +751,17 @@ impl Settings {
 
 impl Drop for Settings {
     fn drop(&mut self) {
-        // SAFETY: the handle came from `RegOpenKeyExW` and is owned by `self`.
+        // SAFETY: the handle came from `RegOpenKeyExW` or `RegCreateKeyExW` and is owned by
+        // `self` alone.
         unsafe {
             let _ = RegCloseKey(self.0);
         }
     }
 }
 
-/// An open handle to [`CONNECTIONS`], created if it did not already exist; see
-/// [`RegistryGuard::force_wpad_auto_detect_off`] for why this fixture needs it at all.
 #[derive(Debug)]
 struct Connections {
     key: HKEY,
-    /// Whether `open` had to create [`CONNECTIONS`]: [`RegistryGuard`]'s cue to delete
-    /// the whole key again on `Drop` rather than leave behind a key this machine never
-    /// had.
     created: bool,
 }
 
@@ -991,8 +793,6 @@ impl Connections {
         }
     }
 
-    /// Read a `REG_BINARY` value, or `None` when it is absent. A present value of another
-    /// type panics before anything is written: restoring `None` deletes.
     fn read_binary(&self, name: &str) -> Option<Vec<u8>> {
         let name_w = wide(name);
         let mut kind = REG_VALUE_TYPE::default();
@@ -1035,10 +835,8 @@ impl Connections {
         Some(data)
     }
 
-    /// Write (`Some`) or delete (`None`) a `REG_BINARY` value.
     fn write_binary(&self, name: &str, value: Option<&[u8]>) {
         let status = self.try_write_binary(name, value);
-        // ERROR_FILE_NOT_FOUND when deleting an already absent value is fine.
         assert!(
             status.0 == 0 || (value.is_none() && status.0 == 2),
             "writing {name}: error {}",
@@ -1079,53 +877,30 @@ impl Drop for Connections {
     }
 }
 
-/// A minimal, valid `DefaultConnectionSettings`/`SavedLegacySettings` blob: no proxy,
-/// no PAC, `PROXY_TYPE_DIRECT` only (`CONNECTION_FLAGS_OFFSET`'s doc comment explains
-/// the layout). Used by [`RegistryGuard::force_wpad_auto_detect_off`] when the blob is
-/// missing outright, which is itself enough to make
-/// `WinHttpGetIEProxyConfigForCurrentUser` report auto-detect as on: a freshly
-/// provisioned profile, such as a CI runner's, has never had "Automatically detect
-/// settings" saved through the LAN settings dialog, so there is no flags byte to clear
-/// and a whole blob has to be minted instead.
 fn minimal_direct_connection_settings() -> Vec<u8> {
     let mut blob = Vec::with_capacity(24);
-    blob.extend_from_slice(&70u32.to_le_bytes()); // version, observed constant
-    blob.extend_from_slice(&1u32.to_le_bytes()); // counter
-    blob.extend_from_slice(&PROXY_TYPE_DIRECT.to_le_bytes()); // flags
-    blob.extend_from_slice(&0u32.to_le_bytes()); // proxy_len
-    blob.extend_from_slice(&0u32.to_le_bytes()); // bypass_len
-    blob.extend_from_slice(&0u32.to_le_bytes()); // pac_len
+    blob.extend_from_slice(&70u32.to_le_bytes());
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&PROXY_TYPE_DIRECT.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
     blob
 }
 
-/// Serialises every test in this file that takes a [`RegistryGuard`]. They all patch the
-/// *same* real `HKCU\...\Internet Settings` values, and cargo serialises test *binaries*,
-/// not the tests inside one, so by default they run concurrently and overwrite each other's
-/// fixtures, which silently destroys a real `ProxyOverride` value. Five lines of `std`
-/// rather than a `serial_test` dependency, because one `Mutex` is the whole requirement.
 static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Snapshots the proxy values (and the WPAD auto-detect baseline) on construction and
-/// restores them on drop, panic or not.
 #[derive(Debug)]
 struct RegistryGuard {
     settings: Settings,
     saved: Vec<(&'static str, Value)>,
     connections: Connections,
-    /// The original bytes of each value in [`CONNECTION_SETTINGS_VALUES`], `None`
-    /// meaning it did not exist before this guard forced auto-detect off.
     connections_saved: Vec<(&'static str, Option<Vec<u8>>)>,
-    /// Held for this guard's whole lifetime; see [`REGISTRY_LOCK`]. `Drop for
-    /// RegistryGuard` runs before any field is dropped, so the restore completes while
-    /// the lock is still held.
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl RegistryGuard {
     fn acquire() -> Self {
-        // A poisoned lock means an earlier test panicked. Its guard still ran `Drop` on
-        // the way out, so the registry is restored and this test may proceed;
-        // propagating the poison would turn one real failure into a cascade.
         let _lock = REGISTRY_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1153,76 +928,6 @@ impl RegistryGuard {
         guard
     }
 
-    /// Force Windows' real "Automatically detect settings" (WPAD) off for the lifetime
-    /// of this guard, independently of [`write_direct_baseline`](Self::write_direct_baseline)
-    /// / [`write_manual_baseline`](Self::write_manual_baseline).
-    ///
-    /// Why this exists: `src/sys/win/mod.rs`'s `resolve_mode` checks auto-detect
-    /// *first* and returns [`ProxyMode::WpadAutoDetect`] immediately when it is on,
-    /// before even looking at `ProxyServer`/`AutoConfigURL`. On a developer's machine
-    /// that switch is often off, so the plain values alone appear to control the
-    /// effective configuration. But `src/sys/win/mod.rs`'s primary read path,
-    /// `WinHttpGetIEProxyConfigForCurrentUser`, does **not** derive `fAutoDetect` from the
-    /// plain `AutoDetect` value this guard already snapshots in [`MANAGED_VALUES`]: it
-    /// derives it from `INTERNET_PER_CONN_FLAGS` in the `DefaultConnectionSettings` /
-    /// `SavedLegacySettings` blobs under [`CONNECTIONS`], and defaults to "on" when that
-    /// blob does not exist at all, the case on a freshly provisioned GitHub Windows
-    /// runner. There `resolve_mode`'s early return means no write to `ProxyServer`,
-    /// `AutoConfigURL` and the rest changes the *effective* mode away from
-    /// `WpadAutoDetect`: a test expecting `Direct` sees `WpadAutoDetect`, and a test
-    /// waiting for a change times out because the watcher correctly refuses to emit a
-    /// config whose effective value never changed.
-    /// Forcing this baseline once, here, makes every test's `write_direct_baseline` /
-    /// `write_manual_baseline` call meaningful on both kinds of machine.
-    ///
-    /// ## Why not the documented `InternetSetOptionW` API instead
-    ///
-    /// WinINet has an official, documented way to flip this same bit:
-    /// `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` with an
-    /// `INTERNET_PER_CONN_OPTION_LIST` carrying an `INTERNET_PER_CONN_FLAGS` option, and
-    /// it does propagate cross-process; it writes through to the same
-    /// `Connections` blobs this fixture patches directly, then broadcasts
-    /// `INTERNET_OPTION_SETTINGS_CHANGED`/`INTERNET_OPTION_REFRESH` so other processes'
-    /// WinINet/WinHTTP caches (including `WinHttpGetIEProxyConfigForCurrentUser`'s) pick
-    /// it up.
-    ///
-    /// This fixture stays with the blob approach, for two reasons:
-    ///
-    /// * `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` takes a pointer to
-    ///   an `INTERNET_PER_CONN_OPTION_LIST` whose `pOptions` field is an array of
-    ///   `INTERNET_PER_CONN_OPTION`, a struct built around a C `union` selected by an
-    ///   adjacent `dwOption` tag. Calling it correctly means constructing that layout by
-    ///   hand and handing WinINet a raw pointer into it: non-trivial `unsafe` FFI, in a
-    ///   fixture whose whole job is to be a trustworthy foundation for the tests above.
-    ///   What this fixture does instead (read a blob's bytes, check a DWORD's bit
-    ///   pattern, write the bytes back) needs no `unsafe` beyond the plain byte-slice
-    ///   reads/writes [`Connections`] already does.
-    /// * Cargo's feature unification applies across the whole build, not just to this
-    ///   test binary: enabling `Win32_Networking_WinInet` even only as a dev-dependency
-    ///   means a `cargo test` invocation compiles this crate's own **library**
-    ///   with that feature turned on too, since `src/` and `tests/` share one build
-    ///   graph for that command. If production code in `src/sys/win/` ever came to
-    ///   call a WinINet API by mistake, a `cargo test` run would not catch it; only
-    ///   `cargo build` or `cargo check --no-default-features` (neither of which
-    ///   pulls in dev-dependencies) would notice the feature being reachable from
-    ///   `src/` at all. Keeping `Win32_Networking_WinInet` out of the dependency tree
-    ///   entirely, as this fixture does, avoids trading the (non-)issue of shipped
-    ///   dependency weight for a dependency mistake that tests would not detect.
-    ///
-    /// This does mean depending on an undocumented format, which is mitigated by: (1)
-    /// every byte this fixture ever writes back on `Drop` is a byte it read from this
-    /// exact machine at [`acquire`](Self::acquire) time, never reconstructed from
-    /// documentation (a misunderstood layout can at worst corrupt the *test* run, not
-    /// the restore); (2) the one fact this fixture *does* assume about the layout, the
-    /// flags offset in [`CONNECTION_FLAGS_OFFSET`], is the byte that moves in a real blob
-    /// when the "Automatically detect settings" checkbox is toggled through the official
-    /// `InternetSetOptionW` API described above, not one taken from third-party writeups;
-    /// (3) production code never parses this blob at all: `src/sys/win/mod.rs`'s
-    /// `read_user_mode` falls back to the plain registry values if
-    /// `WinHttpGetIEProxyConfigForCurrentUser` ever errors, so a malformed blob has a
-    /// safety net there even though this test fixture doesn't need it; and (4) the blast
-    /// radius is this test file alone:
-    /// `src/` is untouched, so a layout surprise here cannot ship.
     fn force_wpad_auto_detect_off(&self) {
         for name in CONNECTION_SETTINGS_VALUES {
             let flags_range = CONNECTION_FLAGS_OFFSET..CONNECTION_FLAGS_OFFSET + 4;
@@ -1231,13 +936,6 @@ impl RegistryGuard {
                     let flags = u32::from_le_bytes(
                         bytes[flags_range.clone()].try_into().expect("4 byte slice"),
                     );
-                    // The offset is the one assumption this guard makes about an
-                    // undocumented layout, so it is checked rather than trusted. A real
-                    // `INTERNET_PER_CONN_FLAGS` always has `PROXY_TYPE_DIRECT` and never
-                    // has a bit outside the four this API defines; a DWORD that fails both
-                    // is not the flags word, and clearing bit 3 of whatever it is would
-                    // corrupt an unrelated setting without reporting an error. Failing here
-                    // instead says which assumption broke.
                     assert!(
                         flags & PROXY_TYPE_DIRECT != 0 && flags & !PROXY_TYPE_KNOWN_BITS == 0,
                         "{name} does not look like INTERNET_PER_CONN_FLAGS at offset \
@@ -1250,8 +948,6 @@ impl RegistryGuard {
                         .copy_from_slice(&(flags & !PROXY_TYPE_AUTO_DETECT).to_le_bytes());
                     bytes
                 }
-                // Absent, or too short to contain a flags DWORD at all: neither can be
-                // patched in place, so mint a fresh, definitely-auto-detect-off blob.
                 _ => minimal_direct_connection_settings(),
             };
             self.connections.write_binary(name, Some(&patched));
@@ -1259,7 +955,6 @@ impl RegistryGuard {
         settle();
     }
 
-    /// A known "no proxy" starting point.
     fn write_direct_baseline(&self) {
         self.settings.write("AutoDetect", &Value::Absent);
         self.settings.write("AutoConfigURL", &Value::Absent);
@@ -1269,7 +964,6 @@ impl RegistryGuard {
         settle();
     }
 
-    /// A known "static proxy" starting point.
     fn write_manual_baseline(&self) {
         self.settings.write("AutoDetect", &Value::Absent);
         self.settings.write("AutoConfigURL", &Value::Absent);
@@ -1282,26 +976,8 @@ impl RegistryGuard {
     }
 }
 
-/// Restores the five plain values and the `Connections` blobs this guard patched,
-/// including the WPAD auto-detect bit
-/// [`force_wpad_auto_detect_off`](RegistryGuard::force_wpad_auto_detect_off) cleared.
-///
-/// `Drop` runs on a panic but not when the test binary is killed outright (a CI job
-/// timeout, Task Manager). The machine's `HKCU` then keeps whatever the test last wrote:
-/// the original `AutoDetect`, `AutoConfigURL`, `ProxyServer`, `ProxyOverride` and
-/// `ProxyEnable` values are lost, and WPAD auto-detect stays off. Nothing restores them;
-/// re-enter the proxy settings by hand. A CI runner is discarded after the job.
-///
-/// `netsh winhttp reset proxy` is not the one-line fix it looks like:
-/// `netsh winhttp` administers WinHTTP's *own* proxy store (a third store, separate
-/// from both the plain `HKCU\...\Internet Settings` values and the `Connections` blobs
-/// this guard patches) so resetting it would not restore the auto-detect bit this guard
-/// cleared. Only the settings app (or Internet Options) writes the store that matters
-/// here.
 impl Drop for RegistryGuard {
     fn drop(&mut self) {
-        // Every value is tried before any failure is reported: a panic at the first would
-        // leave the rest unrestored.
         let mut failed = Vec::new();
         for (name, value) in &self.saved {
             let status = self.settings.try_write(name, value);
@@ -1329,7 +1005,6 @@ impl Drop for RegistryGuard {
         if !failed.is_empty() {
             let report =
                 format!("restoring these registry values failed (name, error): {failed:?}");
-            // A second panic while unwinding would abort before the report is seen.
             if std::thread::panicking() {
                 eprintln!("{report}");
             } else {
@@ -1339,37 +1014,7 @@ impl Drop for RegistryGuard {
     }
 }
 
-// --------------------------------------------------------------------------------
-// group policy fixture: `HKEY_LOCAL_MACHINE`, so this is the one part of this
-// file that needs administrator privileges; see `PolicyKeyGuard::prepare`.
-// --------------------------------------------------------------------------------
-
-/// Prepares, and on `Drop` cleans up, a test that creates the HKLM group policy leaf
-/// key while a watcher is already running.
-///
-/// `prepare` returns `None` (the caller's cue to self-skip) both when the process
-/// cannot write under `HKEY_LOCAL_MACHINE` (not elevated) and when a *real* group
-/// policy key already exists on this machine: overwriting or deleting that would be
-/// destructive to the machine running the test, not a disposable test fixture.
-///
-/// The two cases are handled differently: a real GPO key already present is legitimate on a
-/// developer's own machine (some of them are joined to a domain, or have local policy
-/// configured by hand) and a freshly provisioned CI runner should never hit that branch at
-/// all, so it is left as a plain, explicitly commented skip rather than routed through
-/// `support::skip_or_fail` (consistent with that function's allow-list policy; see its
-/// doc). Lacking write access under `HKEY_LOCAL_MACHINE`, on the other hand, is a
-/// precondition that cannot be determined from the workflow file; routing it through
-/// `support::skip_or_fail` makes it observable: either CI already runs this job elevated
-/// and the test executes for real, or it does not and the job goes red, which is itself the
-/// information needed to fix it, rather than a silent, misleadingly green `ok`.
-///
-/// Cleanup deletes exactly the subtree this guard created and nothing above it: since
-/// opening a registry key requires every ancestor in its path to exist, the first
-/// missing ancestor found by `prepare` proves every path *below* it was absent too, so
-/// deleting that one subtree can never remove a sibling key some other, real policy
-/// put under `Software\Policies`.
 struct PolicyKeyGuard {
-    /// The highest ancestor this guard created.
     created_root: &'static str,
 }
 
@@ -1377,10 +1022,6 @@ impl PolicyKeyGuard {
     fn prepare() -> Option<Self> {
         let leaf = *GROUP_POLICY_ANCESTORS.first().expect("non-empty");
         if hklm_key_exists(leaf) {
-            // Legitimate on a developer's own machine (see this struct's doc); a CI runner
-            // is freshly provisioned and should never reach this branch, so it does *not*
-            // go through `support::skip_or_fail`: it is an allow-listed skip, not an
-            // unexplained one.
             eprintln!(
                 "SKIPPED: a group policy Internet Settings key already exists on this \
                  machine; refusing to touch a real policy"
@@ -1388,8 +1029,6 @@ impl PolicyKeyGuard {
             return None;
         }
 
-        // `GROUP_POLICY_ANCESTORS` is ordered leaf-first; walk it in reverse (broad to
-        // specific) to find the first, topmost segment that does not exist yet.
         let created_root = GROUP_POLICY_ANCESTORS
             .iter()
             .rev()
@@ -1398,8 +1037,6 @@ impl PolicyKeyGuard {
             .expect("the leaf is confirmed absent above, so at least it is missing");
 
         if !try_create_hklm_key(created_root) {
-            // This call is what makes "CI runs this job elevated" observable instead
-            // of silently green; see this struct's doc.
             support::skip_or_fail(
                 "cannot write HKLM\\Software\\Policies\\... (requires an elevated \
                  process; see this test's doc comment to run it for real)",
@@ -1409,9 +1046,6 @@ impl PolicyKeyGuard {
         Some(Self { created_root })
     }
 
-    /// Create the leaf key (any remaining intermediate ancestors are created
-    /// automatically, same as `mkdir -p`) and write a manual-proxy configuration;
-    /// this is the change the test asserts gets detected.
     fn write_manual_baseline(&self) {
         let leaf = *GROUP_POLICY_ANCESTORS.first().expect("non-empty");
         let handle = create_hklm_key(leaf);
@@ -1431,7 +1065,6 @@ impl Drop for PolicyKeyGuard {
     }
 }
 
-/// Whether `HKEY_LOCAL_MACHINE\path` can currently be opened for reading.
 fn hklm_key_exists(path: &str) -> bool {
     let path_w = wide(path);
     let mut key = HKEY::default();
@@ -1456,9 +1089,6 @@ fn hklm_key_exists(path: &str) -> bool {
     true
 }
 
-/// Create `HKEY_LOCAL_MACHINE\path` (any missing intermediate ancestors along the way
-/// too), closing the handle immediately. Returns `false` on `ERROR_ACCESS_DENIED` (the
-/// caller's cue to self-skip) and panics on any other, unexpected failure.
 fn try_create_hklm_key(path: &str) -> bool {
     let path_w = wide(path);
     let mut key = HKEY::default();
@@ -1488,8 +1118,6 @@ fn try_create_hklm_key(path: &str) -> bool {
     true
 }
 
-/// Create (or open, if somehow already present) `HKEY_LOCAL_MACHINE\path` for
-/// reading and writing values, handing the open handle to the caller.
 fn create_hklm_key(path: &str) -> HKEY {
     let path_w = wide(path);
     let mut key = HKEY::default();
@@ -1511,14 +1139,6 @@ fn create_hklm_key(path: &str) -> HKEY {
     key
 }
 
-/// Delete `HKEY_LOCAL_MACHINE\path`, including every value and subkey under it.
-///
-/// The second call is belt-and-braces, not a documented recipe: `RegDeleteTree`'s
-/// reference page says only "deletes the subkeys and values of the specified key
-/// recursively" and spells out just the `lpSubKey == NULL` case, so whether a non-NULL
-/// `lpSubKey` is itself removed is not stated there. Calling `RegDeleteKeyEx` afterwards
-/// covers both readings; if the key is already gone it fails harmlessly, and the result
-/// is discarded.
 fn delete_hklm_key_tree(path: &str) {
     let path_w = wide(path);
     // SAFETY: `path_w` is a NUL terminated UTF-16 buffer alive across both calls.
@@ -1528,8 +1148,6 @@ fn delete_hklm_key_tree(path: &str) {
     }
 }
 
-/// Give the previous batch of writes time to drain before a watcher is created, so a
-/// stale notification from the fixture cannot be mistaken for the change under test.
 fn settle() {
     std::thread::sleep(Duration::from_millis(150));
 }

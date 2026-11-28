@@ -1,5 +1,3 @@
-//! [`PacResolver`]: one entry point that hands each mode to the engine that can answer it.
-
 use url::Url;
 
 use super::{PacEvaluator, PacPolicy, PacScript};
@@ -7,57 +5,53 @@ use crate::config::ProxyConfig;
 use crate::error::Error;
 use crate::resolve::ProxyStep;
 
-// The native engine this target has. The Windows and Apple ones download, and discover
-// after `with_wpad`; the Android one asks the system PAC service, which does both itself.
 #[cfg(pac_native)]
 use super::NativePacResolver as Native;
 
-/// Routes a whole [`ProxyConfig`] to whichever PAC engine answers its mode.
+/// Sends a whole [`ProxyConfig`] to the PAC engine that handles its setting in force.
 ///
-/// The order, first match wins:
+/// The rules, in order. The first one that matches is used:
 ///
-/// 1. [`Direct`](crate::ProxyMode::Direct) / [`Manual`](crate::ProxyMode::Manual):
-///    [`resolve`](crate::resolve()), bypass list included. A `script` is ignored.
+/// 1. [`Direct`](crate::Effective::Direct) / [`Manual`](crate::Effective::Manual) / an
+///    [`Unusable`](crate::PacSource::Unusable) script: [`resolve`](crate::resolve()), bypass
+///    list included. A `script` is ignored.
 /// 2. A URL with no host (`mailto:`, `data:`): Direct, and no engine runs.
-/// 3. A `script` the caller passed: the JS engine, whichever PAC mode is effective. A
-///    caller who fetched the body has already answered the question the mode asks.
-/// 4. [`PacInline`](crate::ProxyMode::PacInline): the JS engine, with the body the mode
-///    carries.
+/// 3. A `script` the caller passed: the JS engine, whichever auto-config is in force. A
+///    caller who fetched the body has already done what the setting asks for.
+/// 4. An [`Inline`](crate::PacSource::Inline) script: the JS engine, with that body.
+/// 5. A script [`Url`](crate::PacSource::Url) / [`AutoDetect`](crate::Effective::AutoDetect)
+///    with a native resolver attached (`with_native`): that resolver's `resolve_config`
+///    answers, its errors included. It is `WinHttpPacResolver` (Windows +
+///    `pac-windows-native`), `CfNetworkPacResolver` (macOS + `pac-macos-native`, iOS +
+///    `pac-ios-native`) or `AndroidPacResolver` (Android + `pac-android-native`), and its
+///    `resolve_config` says which settings and sources it evaluates.
+/// 6. Otherwise what [`resolve_with_pac`](crate::resolve_with_pac) says: a script URL →
+///    [`Error::PacFetchRequired`], discovery → [`Error::PacNotSupported`].
 ///
 /// "The JS engine" is the evaluator attached with [`with_evaluator`](Self::with_evaluator)
 /// when there is one, else [`evaluate`](super::evaluate) under this resolver's [`PacPolicy`].
-/// 5. [`Pac`](crate::ProxyMode::Pac) / [`WpadAutoDetect`](crate::ProxyMode::WpadAutoDetect)
-///    with a native resolver attached (`with_native`): `WinHttpPacResolver::resolve_config`
-///    (Windows + `pac-windows-native`) or `CfNetworkPacResolver::resolve_config` (macOS +
-///    `pac-macos-native`, iOS + `pac-ios-native`), which downloads, and discovers once the resolver was built
-///    `with_wpad(true)`; `AndroidPacResolver::resolve_config` (Android +
-///    `pac-android-native`), which asks the system PAC service through `ProxySelector`.
-/// 6. Otherwise what [`resolve_with_pac`](crate::resolve_with_pac) says: `Pac` →
-///    [`Error::PacFetchRequired`], `WpadAutoDetect` → [`Error::PacNotSupported`].
 ///
-/// A failure is reported, never retried on the other engine: a native error does not fall
-/// back to JS, and a JS error does not fall back to the native one. The two engines
-/// disagree about what a script is allowed to see: [`PacPolicy`] governs the JS engine
-/// only, and the native one uses real DNS and the real local address, so a silent retry
-/// would change which policy produced the answer.
+/// A failure is reported, not retried on the other engine. [`PacPolicy`] governs only the JS
+/// engine, and the native one uses real DNS and the real local address. A retry would change
+/// which policy produced the answer.
 ///
-/// The two budgets are independent: [`PacPolicy::timeout`] bounds a JS evaluation, and the
-/// WinHTTP and CFNetwork resolvers' `timeout` bounds a native resolution, download and
-/// discovery included. The Android resolver has no timeout of its own.
+/// [`PacPolicy::timeout`] bounds only a JS evaluation. A native resolution, download and
+/// discovery included, is bounded by the WinHTTP and CFNetwork resolvers' own `timeout`. The Android resolver has no timeout of its own.
 ///
-/// With no evaluator attached and no QuickJS engine compiled in (`pac-quickjs` off, or on
-/// Android or iOS, where the feature builds without one), the JS arms are
-/// [`Error::PacEngineUnavailable`].
+/// With no evaluator attached and no QuickJS engine compiled in, the JS arms return
+/// [`Error::PacEngineUnavailable`]. QuickJS is missing when `pac-quickjs` is off, and on
+/// Android and iOS, where the feature builds without it.
 ///
 /// ```
 /// # #[cfg(pac_quickjs)] {
 /// use proxy_watch::pac::{PacPolicy, PacResolver};
-/// use proxy_watch::{ProxyConfig, ProxyConfigSource, ProxyMode, ProxyStep, Url};
+/// use proxy_watch::{ProxyConfig, ProxyConfigSource, ProxyStep, SourceRecord, Url};
 ///
-/// let mode = ProxyMode::pac_inline(
+/// let record = SourceRecord::pac_inline(
+///     ProxyConfigSource::Registry,
 ///     "function FindProxyForURL(u, h) { return 'DIRECT'; }".to_owned(),
 /// );
-/// let config = ProxyConfig::from_source(ProxyConfigSource::Registry, mode);
+/// let config = ProxyConfig::from_records(vec![record]);
 /// let url = Url::parse("http://example.net/").unwrap();
 ///
 /// let resolver = PacResolver::new(PacPolicy::new());
@@ -86,12 +80,11 @@ impl PacResolver {
 
     /// Attach the native resolver (`WinHttpPacResolver` on Windows, `CfNetworkPacResolver`
     /// on macOS and iOS, `AndroidPacResolver` on Android) for
-    /// [`Pac`](crate::ProxyMode::Pac) and
-    /// [`WpadAutoDetect`](crate::ProxyMode::WpadAutoDetect) with no caller-supplied script.
+    /// a script [`Url`](crate::PacSource::Url) and
+    /// [`AutoDetect`](crate::Effective::AutoDetect) with no caller-supplied script.
     ///
-    /// Takes a built resolver rather than building one, so that a failure to open a
-    /// session is the caller's to see, not a silent fall back to "fetch it yourself", and
-    /// so that its `with_wpad` choice is the caller's.
+    /// Takes a built resolver, so the caller handles a failure to open a session and
+    /// chooses `with_wpad`.
     #[cfg(pac_native)]
     #[must_use]
     pub fn with_native(mut self, native: Native) -> Self {
@@ -115,7 +108,6 @@ impl PacResolver {
         Ok(resolver)
     }
 
-    /// The attached native resolver, if any.
     #[cfg(pac_native)]
     #[must_use]
     pub fn native(&self) -> Option<&Native> {
@@ -126,9 +118,9 @@ impl PacResolver {
     /// a `SubprocessEvaluator` (feature `pac-subprocess`), so that a script from the
     /// configuration runs in a worker process.
     ///
-    /// The evaluator runs under the policy it was built with; this resolver's
-    /// [`policy`](Self::policy) then governs nothing. The native arm is unchanged: a native
-    /// resolver still answers URL and WPAD modes when no script is passed.
+    /// The evaluator runs under the policy it was built with, and this resolver's
+    /// [`policy`](Self::policy) has no effect. The native arm is unchanged: a native resolver
+    /// still resolves URL and WPAD modes when no script is passed.
     #[must_use]
     pub fn with_evaluator(mut self, evaluator: impl PacEvaluator + Send + Sync + 'static) -> Self {
         self.evaluator = Some(Box::new(evaluator));
@@ -145,10 +137,10 @@ impl PacResolver {
     ///
     /// # Errors
     ///
-    /// Whatever the engine the mode routed to returns: [`resolve_with_pac`]'s errors for the
-    /// JS arms and the fall-through (an attached evaluator's own errors in place of
-    /// [`evaluate`](super::evaluate)'s), and the native resolver's `resolve_config`'s for the
-    /// native arm.
+    /// The errors of the engine the mode was sent to. For the JS arms and the fall-through,
+    /// [`resolve_with_pac`]'s errors, with an attached evaluator's own errors in place of
+    /// [`evaluate`](super::evaluate)'s. For the native arm, the native resolver's
+    /// `resolve_config` errors.
     ///
     /// [`resolve_with_pac`]: crate::resolve_with_pac
     pub fn resolve_config(
@@ -161,8 +153,8 @@ impl PacResolver {
         if let Some(native) = &self.native
             && script.is_none()
             && matches!(
-                config.effective,
-                crate::ProxyMode::Pac { .. } | crate::ProxyMode::WpadAutoDetect
+                config.effective(),
+                crate::Effective::Pac(crate::PacSource::Url(_)) | crate::Effective::AutoDetect
             )
         {
             return native.resolve_config(config, url);
@@ -205,10 +197,8 @@ impl std::fmt::Debug for PacResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ProxyConfigSource, ProxyMode};
+    use crate::{ProxyConfigSource, SourceRecord};
 
-    // Whether or not this build has a native resolver, attaching it leaves the other arms
-    // answering as before.
     #[test]
     fn attaching_the_system_native_keeps_direct_direct() {
         let resolver = PacResolver::new(PacPolicy::new())
@@ -216,7 +206,7 @@ mod tests {
             .unwrap();
         #[cfg(pac_native)]
         assert!(resolver.native().is_some());
-        let config = ProxyConfig::from_source(ProxyConfigSource::Env, ProxyMode::Direct);
+        let config = ProxyConfig::from_records(vec![SourceRecord::direct(ProxyConfigSource::Env)]);
         let url = Url::parse("http://example.net/").unwrap();
         assert_eq!(
             resolver.resolve_config(&config, &url, None).unwrap(),
