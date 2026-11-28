@@ -563,6 +563,9 @@ class WatchTest(unittest.TestCase):
                 def on_change(self, err, snapshot):
                     pass
             owner = Owner()
+            deadline = time.monotonic() + 10
+            while threads() == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
             print(threads() > 0)
             del owner
             gc.collect()
