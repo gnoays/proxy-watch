@@ -15,8 +15,8 @@
 //! per-scheme branch
 //! runs instead: no `Scheme::All`, so `ftp` and `socks` answer Direct on a machine whose
 //! administrator pointed every protocol at one proxy. `gsettings_map`'s own tests cover
-//! both branches, but they build the key map by hand and so hold the choice without ever
-//! holding the reading that feeds it.
+//! both branches, but they build the key map by hand. They hold the choice, not the reading
+//! that feeds it.
 //!
 //! A separate binary because `GSETTINGS_BACKEND` is process-wide, and the keyfile backend
 //! rather than dconf because a fixture must not write to the machine's own settings. See
@@ -28,15 +28,12 @@ mod support;
 
 use std::fs;
 
-use proxy_watch::{ProxyConfigSource, ProxyEndpoint, Scheme};
+use proxy_watch::{ProxyConfigSource, ProxyEndpoint, ProxyEntry, Scheme};
 
 use support::skip_or_fail;
 
 const SCHEMA: &str = "org.gnome.system.proxy";
 
-// Only the `http` child is named. `use-same-proxy` is written rather than left to its
-// default so that the fixture states what it is testing, and so that a distribution that
-// ships a different default cannot turn this into an unnoticed test of the other branch.
 const STORE: &str = "[system/proxy]\n\
                      mode='manual'\n\
                      use-same-proxy=true\n\
@@ -57,7 +54,6 @@ fn the_http_child_covers_every_protocol_when_the_store_says_it_does() {
     unsafe {
         std::env::set_var("GSETTINGS_BACKEND", "keyfile");
         std::env::set_var("XDG_CONFIG_HOME", &root);
-        // No `kioslaverc` is written beside it, so GNOME is the only store here.
         std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
     }
 
@@ -75,22 +71,23 @@ fn the_http_child_covers_every_protocol_when_the_store_says_it_does() {
     let config = proxy_watch::read().expect("reading the configuration");
     let gnome = config
         .source(ProxyConfigSource::GSettings)
+        .and_then(|record| record.effective().manual())
         .unwrap_or_else(|| {
             panic!(
-                "the fixture store is the GNOME source: {:?}",
+                "the fixture store is the GNOME source with static proxies: {:?}",
                 config.sources
             )
         });
     let ftp = gnome
-        .endpoint_for(Scheme::Ftp)
+        .entry_for(Scheme::Ftp)
+        .and_then(ProxyEntry::endpoint)
         .map(ProxyEndpoint::authority);
     let socks = gnome
-        .endpoint_for(Scheme::Socks)
+        .entry_for(Scheme::Socks)
+        .and_then(ProxyEntry::endpoint)
         .map(ProxyEndpoint::authority);
     let _ = fs::remove_dir_all(&root);
 
-    // Neither child is named in the store, so each of these can only be the catch-all the
-    // `http` child was given, which is the whole effect of the key.
     let expected = Some("proxy.example:3128".to_owned());
     assert_eq!(
         ftp, expected,

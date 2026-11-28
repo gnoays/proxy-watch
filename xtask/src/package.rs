@@ -1,19 +1,8 @@
-//! `cargo xtask package`: builds one binding for one target and packs what a registry or a
-//! release page takes, with the license files beside it.
-//!
-//! Linux artifacts are linked with `cargo zigbuild` against glibc 2.17 (or musl), so they load
-//! on any distribution as old as manylinux2014; `cargo zigbuild` and `zig` come from PyPI
-//! (`cargo-zigbuild`, `ziglang`). Every other target builds with the host toolchain: macOS
-//! builds both architectures, Windows MSVC both, and Android takes the NDK linker the caller
-//! names in `CARGO_TARGET_<TRIPLE>_LINKER`. That NDK's `sysroot/NOTICE` must carry the bionic
-//! text the Android notice quotes, or the packaging stops.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{render_notice, repo, run};
 
-/// The npm platform suffix napi-rs gives each target the Node binding is built for.
 const NODE_PLATFORMS: [(&str, &str); 9] = [
     ("x86_64-unknown-linux-gnu", "linux-x64-gnu"),
     ("aarch64-unknown-linux-gnu", "linux-arm64-gnu"),
@@ -26,8 +15,6 @@ const NODE_PLATFORMS: [(&str, &str); 9] = [
     ("aarch64-pc-windows-msvc", "win32-arm64-msvc"),
 ];
 
-/// `binding` for `target` into `out`: an npm tarball, a wheel, or a C archive. `target` is
-/// `root` for the Node package that holds the loader and the typings.
 pub(crate) fn package(binding: &str, target: &str, out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = &std::path::absolute(out).map_err(|e| e.to_string())?;
@@ -40,7 +27,6 @@ pub(crate) fn package(binding: &str, target: &str, out: &Path) -> Result<(), Str
     }
 }
 
-/// `LICENSE-MIT`, `LICENSE-APACHE` and the notice for `binding` on `target` into `dir`.
 pub(crate) fn stage(binding: &str, target: &str, dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     copy_licenses(dir)?;
@@ -78,16 +64,8 @@ fn node(target: &str, out: &Path) -> Result<(), String> {
     npm_pack(&dir, out)
 }
 
-/// The interpreters a wheel is built for beside the `abi3` one. The free-threaded build has no
-/// stable ABI before 3.15, so each of its versions takes a wheel of its own.
 const FREE_THREADED: [&str; 1] = ["python3.14t"];
 
-/// Two wheels for `target`: the `abi3` one, and one for each [`FREE_THREADED`] interpreter.
-///
-/// maturin takes a free-threaded wheel's extension suffix from an interpreter of that name on
-/// `PATH`, if there is one, even when it runs on another architecture, and from its own table
-/// for the target otherwise. So a cross build runs with no such interpreter on `PATH`;
-/// `check_bindings_artifacts.py` fails a wheel whose suffix names another architecture.
 fn python(target: &str, out: &Path) -> Result<(), String> {
     let dir = repo().join("bindings/python");
     stage("python", target, &dir)?;
@@ -144,14 +122,11 @@ fn c(target: &str, out: &Path) -> Result<(), String> {
         shared_library("proxy_watch_c", target),
     ];
     if windows {
-        // The import library a program links to load the DLL.
         libs.push("proxy_watch_c.dll.lib".to_owned());
     }
     for file in libs {
         copy(&built.join(&file), &lib.join(&file))?;
     }
-    // What a program linking the static library adds to its link line, as rustc reports it
-    // for this target.
     std::fs::write(lib.join("native-static-libs.txt"), format!("{native}\n"))
         .map_err(|e| e.to_string())?;
     copy(
@@ -159,7 +134,6 @@ fn c(target: &str, out: &Path) -> Result<(), String> {
         &root.join("README.md"),
     )?;
     stage("c", target, &root)?;
-    // `tar` on a Windows runner is bsdtar, which writes a zip when the name says so.
     let archive = if windows {
         format!("{name}.zip")
     } else {
@@ -174,7 +148,6 @@ fn c(target: &str, out: &Path) -> Result<(), String> {
     std::fs::remove_dir_all(&root).map_err(|e| e.to_string())
 }
 
-/// What a [`cargo_build`] produces, which decides how it links.
 #[derive(Clone, Copy, PartialEq)]
 enum Build {
     /// A Node addon. On Windows it links the C runtime statically: `node.exe` carries its
@@ -186,42 +159,27 @@ enum Build {
     Library,
 }
 
-// Builds `package` for `target` in release mode and returns the directory its libraries land
-// in, and for `Build::Library` the libraries rustc says a program linking its static library
-// needs as well.
 fn cargo_build(
     package: &str,
     target: &str,
     build: Build,
 ) -> Result<(PathBuf, Option<String>), String> {
     let mut cargo = Command::new(env!("CARGO"));
-    // The compiler whose standard library the notice quotes.
     cargo.env("RUSTC", crate::std_notice::rustc_binary()?);
-    // Every flag goes in this one variable: `RUSTFLAGS`, when set, replaces it rather than
-    // adding to it.
     let mut flags = Vec::new();
     if build == Build::Addon && target.ends_with("-windows-msvc") {
         flags.push("-C target-feature=+crt-static");
     }
     if target.contains("-linux-gnu") {
-        // The `.2.17` suffix is `cargo zigbuild`'s: link against that glibc's symbols.
         cargo.args(["zigbuild", "--target", &format!("{target}.2.17")]);
     } else if target.ends_with("-linux-musl") {
-        // A musl target links the C library statically by default, which leaves no
-        // `cdylib` to build; a Node addon, a Python module or a shared C library has to load
-        // into a process that already has one.
         cargo.args(["zigbuild", "--target", target]);
         flags.push("-C target-feature=-crt-static");
     } else {
         cargo.args(["build", "--target", target]);
     }
     if build == Build::Library {
-        // rustc prints the line only while it writes a static library, so the build that
-        // produces it is the one that reports it.
         flags.push("--print native-static-libs");
-        // The line is read back out of stderr, so it has to arrive as plain text: under
-        // `CARGO_TERM_COLOR=always`, which the release workflow sets, it ends in an ANSI
-        // reset that the linker then reads as part of the last library's name.
         cargo.env("CARGO_TERM_COLOR", "never");
     }
     if !flags.is_empty() {
@@ -267,7 +225,6 @@ fn static_library(stem: &str, target: &str) -> String {
 }
 
 fn npm_pack(dir: &Path, out: &Path) -> Result<(), String> {
-    // A batch file is spawned by its full name; `npm` alone is not found on Windows.
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     run(Command::new(npm)
         .args(["pack", "--pack-destination"])
@@ -281,7 +238,6 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", from.display()))
 }
 
-// The `version` of the package in the manifest at `path`, relative to the repository.
 fn version(path: &str) -> Result<String, String> {
     let manifest =
         std::fs::read_to_string(repo().join(path)).map_err(|e| format!("{path}: {e}"))?;
